@@ -125,7 +125,7 @@ _pager_S_memory_object_data_request (struct pager *p,
   return 0;
 
  error_read:
-  /* Record the error before the kernel reports it to the faulting thread.  */
+  /* Record the error before the kernel reports it.  */
   pthread_mutex_lock (&p->interlock);
   _pager_mark_object_error (p, offset, length, EIO);
   pthread_mutex_unlock (&p->interlock);

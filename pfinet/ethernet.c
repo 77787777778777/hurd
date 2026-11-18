@@ -305,6 +305,10 @@ ethernet_xmit (struct sk_buff *skb, struct device *dev)
 	}
       else if (err)
 	{
+	  /* The driver did not take the frame: its transmit queue is
+	     full (the write does not wait), or the device reported an
+	     error.  An Ethernet may lose frames, and the protocols above
+	     send again what matters.  */
 	  retbuf.tx_dropped++;
 	  break;
 	}

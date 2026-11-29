@@ -22,6 +22,15 @@
 #include <assert-backtrace.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
+
+/* How long S_proc_getmsgport waits for a process whose msgport died to
+   actually die before reporting failure.  Such processes are usually
+   exiting, but they can linger forever, e.g. when a debugger stops them
+   after their msgport went away; waiting unboundedly then hangs every
+   caller, and ps(1) fetches the msgport of every process it lists, so a
+   single lingering process used to wedge ps entirely.  */
+#define MSGPORT_DEATH_WAIT_SECS 5
 
 /* Check to see if process P is blocked trying to get the message
    port of process AVAILP; if so, return its call.  */
@@ -132,8 +141,9 @@ S_proc_getmsgport (struct proc *callerp,
 		   mach_port_t *msgport,
                    mach_msg_type_name_t *msgport_type)
 {
-  int cancel;
+  error_t err;
   struct proc *p;
+  struct timespec deadline;
 
   if (!callerp)
     return EOPNOTSUPP;
@@ -164,16 +174,27 @@ S_proc_getmsgport (struct proc *callerp,
       /* Fallback.  */
     }
 
+  /* Bound the wait loop below so a process that never dies after its
+     msgport did cannot hang our caller forever.  */
+  clock_gettime (CLOCK_REALTIME, &deadline);
+  deadline.tv_sec += MSGPORT_DEATH_WAIT_SECS;
+
  restart:
   while (p && p->p_deadmsg && !p->p_dead)
     {
       callerp->p_msgportwait = 1;
       p->p_checkmsghangs = 1;
-      cancel = pthread_hurd_cond_wait_np (&callerp->p_wakeup, &global_lock);
+      err = pthread_hurd_cond_timedwait_np (&callerp->p_wakeup,
+					    &global_lock, &deadline);
       if (callerp->p_dead)
 	return EOPNOTSUPP;
-      if (cancel)
-	return EINTR;
+      if (err == ETIMEDOUT)
+	/* The process is not dying on its own; report the msgport as
+	   unavailable instead of hanging the caller forever.  */
+	return EIO;
+      if (err)
+	/* EINTR from hurd_thread_cancel, or an unexpected error.  */
+	return err;
 
       /* Refetch P in case it went away while we were waiting.  */
       p = pid_find_allow_zombie (pid);

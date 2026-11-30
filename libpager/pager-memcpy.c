@@ -79,6 +79,31 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 
 	  vm_deallocate (mach_task_self (), window, window_size);
 
+	  if (err == KERN_MEMORY_ERROR)
+	    /* The copy faulted inside the kernel, so no signal is
+	       delivered and the `fault' handler below never runs; the
+	       kernel reports only KERN_MEMORY_ERROR, dropping the error
+	       the pager raised (e.g. ENOSPC from pager_unlock_page).
+	       libpager records that error in the pagemap with
+	       _pager_mark_object_error before the kernel resumes this
+	       thread (data-request.c relies on the same ordering for the
+	       SIGSEGV path), so recover it here like `fault' does.  The
+	       faulting page is the first one in the window carrying an
+	       error: earlier pages either copied cleanly or were marked
+	       no-error on their successful pagein, and pages after it
+	       were never requested because vm_copy aborted there.  */
+	    {
+	      error_t perr = 0;
+	      vm_offset_t page;
+
+	      for (page = offset;
+		   page < offset + window_size && perr == 0;
+		   page += vm_page_size)
+		perr = pager_get_error (pager, page);
+	      if (perr)
+		err = perr;
+	    }
+
 	  if (err)
 	    return err;
 

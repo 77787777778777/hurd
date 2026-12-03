@@ -513,4 +513,27 @@ void _ports_complete_deallocate (struct port_info *);
 error_t _ports_create_port_internal (struct port_class *, struct port_bucket *,
 				     size_t, void *, int);
 
+/* Batch of thread handles to cancel after _ports_lock is released.
+   hurd_thread_cancel can block indefinitely (thread_suspend on a thread
+   in an uninterruptible kernel wait), so it must never run while
+   _ports_lock is held: the uninterruptible wait is typically a pagein
+   that only a thread blocked on _ports_lock (ports_begin_rpc in the
+   pager demuxer) can answer.  Collect the handles under the lock,
+   cancel them outside it.  */
+struct _ports_cancel_batch
+{
+#define _PORTS_CANCEL_BATCH 64
+  thread_t stack[_PORTS_CANCEL_BATCH];
+  thread_t *threads;		/* heap copy once grown, else 0 */
+  unsigned count;
+  unsigned cap;
+};
+
+/* Add THREAD to BATCH (drops the entry silently on ENOMEM: the RPC is
+   then merely not accelerated, it still drains via the callers' waits).
+   Must be called with _ports_lock held.  */
+void _ports_cancel_batch_add (struct _ports_cancel_batch *batch, thread_t thread);
+/* Cancel every handle in BATCH and release its storage.  */
+void _ports_cancel_batch_run (struct _ports_cancel_batch *batch);
+
 #endif

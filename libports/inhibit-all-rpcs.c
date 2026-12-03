@@ -34,6 +34,8 @@ ports_inhibit_all_rpcs (void)
   else
     {
       int this_one = 0;
+      thread_t self = hurd_thread_self ();
+      struct _ports_cancel_batch batch = { .cap = _PORTS_CANCEL_BATCH };
 
       pthread_rwlock_rdlock (&_ports_htable_lock);
       HURD_IHASH_ITERATE (&_ports_htable, portstruct)
@@ -45,17 +47,24 @@ ports_inhibit_all_rpcs (void)
 	    {
 	      /* Avoid cancelling the calling thread if it's currently
 		 handling a RPC.  */
-	      if (rpc->thread == hurd_thread_self ())
+	      if (rpc->thread == self)
 		this_one = 1;
 	      else
-		hurd_thread_cancel (rpc->thread);
+		_ports_cancel_batch_add (&batch, rpc->thread);
 	    }
 	}
       pthread_rwlock_unlock (&_ports_htable_lock);
 
+      /* Block new RPCs while _ports_lock is dropped for the cancels
+		 (begin_rpc blocks on _ports_block while the WAIT flag is
+		 set), then cancel outside the lock; see ports_interrupt_rpcs.  */
+      _ports_flags |= _PORTS_INHIBIT_WAIT;
+      pthread_mutex_unlock (&_ports_lock);
+      _ports_cancel_batch_run (&batch);
+      pthread_mutex_lock (&_ports_lock);
+
       while (_ports_total_rpcs > this_one)
 	{
-	  _ports_flags |= _PORTS_INHIBIT_WAIT;
 	  if (pthread_hurd_cond_wait_np (&_ports_block, &_ports_lock))
 	    /* We got cancelled.  */
 	    {
@@ -65,6 +74,10 @@ ports_inhibit_all_rpcs (void)
 	}
 
       _ports_flags &= ~_PORTS_INHIBIT_WAIT;
+      /* Wake begin_rpc waiters that blocked on the transient WAIT flag
+	 so they re-evaluate INHIBITED instead of sleeping until some
+	 later broadcast.  */
+      pthread_cond_broadcast (&_ports_block);
       if (! err)
 	_ports_flags |= _PORTS_INHIBITED;
     }

@@ -35,21 +35,39 @@ ports_inhibit_port_rpcs (void *portstruct)
     {
       struct rpc_info *rpc;
       struct rpc_info *this_rpc = 0;
-  
+      thread_t self = hurd_thread_self ();
+      struct _ports_cancel_batch batch = { .cap = _PORTS_CANCEL_BATCH };
+
       for (rpc = pi->current_rpcs; rpc; rpc = rpc->next)
 	{
 	  /* Avoid cancelling the calling thread.  */
-	  if (rpc->thread == hurd_thread_self ())
+	  if (rpc->thread == self)
 	    this_rpc = rpc;
 	  else
-	    hurd_thread_cancel (rpc->thread);
+	    _ports_cancel_batch_add (&batch, rpc->thread);
 	}
+
+      /* Block new RPCs while _ports_lock is dropped for the cancels,
+	 then cancel outside the lock; see ports_interrupt_rpcs.  */
+      pi->flags |= PORT_INHIBIT_WAIT;
+      pthread_mutex_unlock (&_ports_lock);
+      _ports_cancel_batch_run (&batch);
+      pthread_mutex_lock (&_ports_lock);
+
+      /* The cancel window may have ended our own RPC; re-find it so
+	 the drain check below never dereferences a stale rpc_info.  */
+      this_rpc = 0;
+      for (rpc = pi->current_rpcs; rpc; rpc = rpc->next)
+	if (rpc->thread == self)
+	  {
+	    this_rpc = rpc;
+	    break;
+	  }
 
       while (pi->current_rpcs
 	     /* If this thread's RPC is the only one left, it doesn't count. */
 	     && !(pi->current_rpcs == this_rpc && ! this_rpc->next))
 	{
-	  pi->flags |= PORT_INHIBIT_WAIT;
 	  if (pthread_hurd_cond_wait_np (&_ports_block, &_ports_lock))
 	    /* We got cancelled.  */
 	    {
@@ -59,6 +77,7 @@ ports_inhibit_port_rpcs (void *portstruct)
 	}
 
       pi->flags &= ~PORT_INHIBIT_WAIT;
+      pthread_cond_broadcast (&_ports_block);
       if (! err)
 	pi->flags |= PORT_INHIBITED;
     }

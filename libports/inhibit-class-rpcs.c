@@ -33,6 +33,8 @@ ports_inhibit_class_rpcs (struct port_class *class)
   else
     {
       int this_one = 0;
+      thread_t self = hurd_thread_self ();
+      struct _ports_cancel_batch batch = { .cap = _PORTS_CANCEL_BATCH };
 
       pthread_rwlock_rdlock (&_ports_htable_lock);
       HURD_IHASH_ITERATE (&_ports_htable, portstruct)
@@ -45,17 +47,23 @@ ports_inhibit_class_rpcs (struct port_class *class)
 	  for (rpc = pi->current_rpcs; rpc; rpc = rpc->next)
 	    {
 	      /* Avoid cancelling the calling thread.  */
-	      if (rpc->thread == hurd_thread_self ())
+	      if (rpc->thread == self)
 		this_one = 1;
 	      else
-		hurd_thread_cancel (rpc->thread);
+		_ports_cancel_batch_add (&batch, rpc->thread);
 	    }
 	}
       pthread_rwlock_unlock (&_ports_htable_lock);
 
+      /* Block new RPCs while _ports_lock is dropped for the cancels,
+	 then cancel outside the lock; see ports_interrupt_rpcs.  */
+      class->flags |= PORT_CLASS_INHIBIT_WAIT;
+      pthread_mutex_unlock (&_ports_lock);
+      _ports_cancel_batch_run (&batch);
+      pthread_mutex_lock (&_ports_lock);
+
       while (class->rpcs > this_one)
 	{
-	  class->flags |= PORT_CLASS_INHIBIT_WAIT;
 	  if (pthread_hurd_cond_wait_np (&_ports_block, &_ports_lock))
 	    /* We got cancelled.  */
 	    {
@@ -65,6 +73,7 @@ ports_inhibit_class_rpcs (struct port_class *class)
 	}
 
       class->flags &= ~PORT_CLASS_INHIBIT_WAIT;
+      pthread_cond_broadcast (&_ports_block);
       if (! err)
 	class->flags |= PORT_CLASS_INHIBITED;
     }

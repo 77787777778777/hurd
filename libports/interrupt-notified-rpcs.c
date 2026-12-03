@@ -35,6 +35,7 @@ ports_interrupt_notified_rpcs (void *object,
   if (_ports_notifications)
     {
       struct ports_notify *np;
+      struct _ports_cancel_batch batch = { .cap = _PORTS_CANCEL_BATCH };
 
       pthread_mutex_lock (&_ports_lock);
       for (np = _ports_notifications; np; np = np->next)
@@ -45,11 +46,14 @@ ports_interrupt_notified_rpcs (void *object,
 	      if (req->pending)
 		{
 		  req->pending--;
-		  hurd_thread_cancel (req->rpc->thread);
+		  _ports_cancel_batch_add (&batch, req->rpc->thread);
 		}
 	    break;
 	  }
       pthread_mutex_unlock (&_ports_lock);
+
+      /* See ports_interrupt_rpcs: cancel outside _ports_lock.  */
+      _ports_cancel_batch_run (&batch);
     }
 }
 

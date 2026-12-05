@@ -81,8 +81,11 @@ ports_transfer_right (void *tostruct,
   topi->cancel_threshold = frompi->cancel_threshold;
   topi->mscount = frompi->mscount;
 
-  pthread_mutex_unlock (&_ports_lock);
-
+  /* Re-adding the port is an htable mutation, so it belongs inside
+     _ports_lock like the removals above: hurd_ihash_add evicts a live
+     same-key entry via add_one's silent locp_remove, and doing that
+     after _ports_lock is released lets it race a concurrent teardown
+     of that entry's port_info.  */
   if (port)
     {
       pthread_rwlock_wrlock (&_ports_htable_lock);
@@ -91,6 +94,12 @@ ports_transfer_right (void *tostruct,
       err = hurd_ihash_add (&topi->bucket->htable, port, topi);
       pthread_rwlock_unlock (&_ports_htable_lock);
       assert_perror_backtrace (err);
+    }
+
+  pthread_mutex_unlock (&_ports_lock);
+
+  if (port)
+    {
       /* This is an optimization.  It may fail.  */
       mach_port_set_protected_payload (mach_task_self (), port,
 				       (unsigned long) topi);

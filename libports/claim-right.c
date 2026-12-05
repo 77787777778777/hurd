@@ -29,27 +29,53 @@ ports_claim_right (void *portstruct)
 {
   error_t err;
   struct port_info *pi = portstruct;
-  mach_port_t ret = pi->port_right;
+  mach_port_t ret;
+  int deref = 0;
+
+  /* Claiming removes the port from both hash tables, so it has to hold
+     _ports_lock like every other remover: a destroy_right racing
+     between the old lock-less removal and the clearing of
+     pi->port_right used to hit the tombstone abort in libihash. */
+  pthread_mutex_lock (&_ports_lock);
+  ret = pi->port_right;
 
   if (ret == MACH_PORT_NULL)
-    return ret;
+    {
+      pthread_mutex_unlock (&_ports_lock);
+      return ret;
+    }
 
   pthread_rwlock_wrlock (&_ports_htable_lock);
-  hurd_ihash_locp_remove (&_ports_htable, pi->ports_htable_entry);
-  hurd_ihash_locp_remove (&pi->bucket->htable, pi->hentry);
+  if (hurd_ihash_value_valid (*pi->ports_htable_entry))
+    {
+      hurd_ihash_locp_remove (&_ports_htable, pi->ports_htable_entry);
+      hurd_ihash_locp_remove (&pi->bucket->htable, pi->hentry);
+    }
+  else
+    {
+      /* The entries are already gone (a destroy_right raced us and set
+	 port_right to MACH_PORT_DEAD); removing them again would hit
+	 libihash's tombstone abort, and the right cannot be moved out
+	 any more.  */
+    }
   pthread_rwlock_unlock (&_ports_htable_lock);
-  err = mach_port_move_member (mach_task_self (), ret, MACH_PORT_NULL);
-  assert_perror_backtrace (err);
-  pthread_mutex_lock (&_ports_lock);
+
   pi->port_right = MACH_PORT_NULL;
   if (pi->flags & PORT_HAS_SENDRIGHTS)
     {
       pi->flags &= ~PORT_HAS_SENDRIGHTS;
-      pthread_mutex_unlock (&_ports_lock);
-      ports_port_deref (pi);
+      deref = 1;
     }
-  else
-    pthread_mutex_unlock (&_ports_lock);
+  pthread_mutex_unlock (&_ports_lock);
+
+  if (MACH_PORT_VALID (ret))
+    {
+      err = mach_port_move_member (mach_task_self (), ret, MACH_PORT_NULL);
+      assert_perror_backtrace (err);
+    }
+
+  if (deref)
+    ports_port_deref (pi);
 
   return ret;
 }

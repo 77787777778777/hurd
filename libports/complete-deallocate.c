@@ -30,7 +30,23 @@ _ports_complete_deallocate (struct port_info *pi)
   if (MACH_PORT_VALID (pi->port_right))
     {
       struct references result;
+      mach_port_t port_right = pi->port_right;
+      error_t err;
 
+      /* Every htable mutation in libports happens under _ports_lock
+         (destroy-right, claim-right, reallocate-*, transfer-right,
+         create-internal, import-port), so taking it first serializes
+         this teardown against all other removers and closes the window
+         this file used to have between the entry removals and the
+         clearing of pi->port_right - the window in which a twin passed
+         its MACH_PORT_VALID test and removed the already-tombstoned
+         entries.
+         That clears the 1995 property of upstream d76e2577 (clear
+         PI->port_right before releasing _ports_lock) lost in 78343e97
+         (lock-less refcounting) and b2ae574d (global hash table).  The
+         htable wrlock nests inside _ports_lock, the order
+         create-internal.c and destroy-right.c already use.  */
+      pthread_mutex_lock (&_ports_lock);
       pthread_rwlock_wrlock (&_ports_htable_lock);
       refcounts_references (&pi->refcounts, &result);
       if (result.hard > 0 || result.weak > 1)
@@ -38,6 +54,21 @@ _ports_complete_deallocate (struct port_info *pi)
           /* A reference was reacquired through a hash table lookup.
              It's fine, we didn't touch anything yet.  */
           pthread_rwlock_unlock (&_ports_htable_lock);
+          pthread_mutex_unlock (&_ports_lock);
+          return;
+        }
+
+      /* With all mutations serialized by _ports_lock this can only
+         happen if a remover ran without it; let the remover that owns
+         the teardown proceed.  This replaces libihash's locp_remove
+         abort, which wedged the whole server: with every thread
+         blocked, abort()'s msg_sig_post has no receiving thread, so
+         abort() never completes and the server stays alive holding the
+         htable wrlock.  */
+      if (! hurd_ihash_value_valid (*pi->ports_htable_entry))
+        {
+          pthread_rwlock_unlock (&_ports_htable_lock);
+          pthread_mutex_unlock (&_ports_lock);
           return;
         }
 
@@ -47,18 +78,32 @@ _ports_complete_deallocate (struct port_info *pi)
       refcounts_deref_weak (&pi->refcounts, &result);
       pthread_rwlock_unlock (&_ports_htable_lock);
 
-      error_t err = mach_port_mod_refs (mach_task_self (), pi->port_right,
-					MACH_PORT_RIGHT_RECEIVE, -1);
-      assert_perror_backtrace (err);
+      /* Clear the port right and account the bucket/class while still
+         holding _ports_lock, so no concurrent remover can observe a
+         stale valid port_right; the port_right-less path below needs
+         the same critical section for its accounting.  */
       pi->port_right = MACH_PORT_NULL;
+      pi->bucket->count--;
+      pi->class->count--;
+      pthread_mutex_unlock (&_ports_lock);
+
+      /* The RPC stays outside _ports_lock: holding it across a
+         msg_send can deadlock the server.  */
+      err = mach_port_mod_refs (mach_task_self (), port_right,
+				MACH_PORT_RIGHT_RECEIVE, -1);
+      assert_perror_backtrace (err);
     }
-
-  pthread_mutex_lock (&_ports_lock);
-
-  pi->bucket->count--;
-  pi->class->count--;
-
-  pthread_mutex_unlock (&_ports_lock);
+  else
+    {
+      /* The receive right is already gone (claim_right took it, or
+         destroy_right destroyed it), so there is nothing in the hash
+         tables and no mod_refs to do; only the accounting and the
+         teardown below remain.  */
+      pthread_mutex_lock (&_ports_lock);
+      pi->bucket->count--;
+      pi->class->count--;
+      pthread_mutex_unlock (&_ports_lock);
+    }
 
   if (pi->class->clean_routine)
     (*pi->class->clean_routine)(pi);

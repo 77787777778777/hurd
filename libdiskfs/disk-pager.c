@@ -89,11 +89,28 @@ diskfs_start_disk_pager (struct user_pager_info *upi,
   mach_port_deallocate (mach_task_self (), disk_pager_port);
 }
 
+/* Return the pager object offset of the page containing ADDR, which must be
+   an address inside the disk image mapping.  The pager records errors per
+   object offset, not per faulting address, and the disk image is mapped at
+   a non-zero base address, so the offset has to be computed explicitly.
+   libpager/pager-memcpy.c performs the same conversion for the mappings it
+   installs itself.  */
+static vm_address_t
+disk_image_offset (vm_address_t addr)
+{
+  return addr - preemptor.first;
+}
+
 static void
 fault_handler (int sig, long int sigcode, struct sigcontext *scp)
 {
   jmp_buf *env;
   error_t err;
+  vm_address_t offset;
+
+  /* SIGCODE is the faulting address; it lies within the disk image mapping
+     because the signal preemptor only fires for those addresses.  */
+  offset = disk_image_offset ((vm_address_t) sigcode);
 
 #ifndef NDEBUG
   if (diskfs_exception_diu == NULL)
@@ -105,7 +122,7 @@ fault_handler (int sig, long int sigcode, struct sigcontext *scp)
 	     preemptor.first, preemptor.last,
 	     scp->sc_pc, scp->sc_error);
       assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
-      err = pager_get_error (diskfs_disk_pager, sigcode);
+      err = pager_get_error (diskfs_disk_pager, offset);
       assert_backtrace (err);
       assert_perror_backtrace (err);
     }
@@ -118,8 +135,18 @@ fault_handler (int sig, long int sigcode, struct sigcontext *scp)
 
   /* Fetch the error code from the pager.  */
   assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
-  err = pager_get_error (diskfs_disk_pager, sigcode);
-  assert_backtrace (err);
+  err = pager_get_error (diskfs_disk_pager, offset);
+  if (err == 0)
+    {
+      /* The pager has no error recorded for this page.  A concurrent
+	 successful page-in may have cleared the error that was recorded for
+	 this page before we got here.  The kernel did report a memory error
+	 for the access, so report EIO to the faulting thread instead of
+	 aborting the translator: the operation that faulted fails with EIO
+	 but the filesystem stays alive.  */
+      error (0, EIO, "no pager error for disk image offset %#lx", offset);
+      err = EIO;
+    }
 
   /* Make `diskfault_catch' return the error code.  */
   longjmp (*env, err);

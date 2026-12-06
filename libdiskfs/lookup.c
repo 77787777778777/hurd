@@ -179,8 +179,11 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
       return EAGAIN;
     }
 
-  if (l_flags == LOOKUP)
-    /* Check the cache first */
+  if ((l_flags & ~SPEC_DOTDOT) == LOOKUP)
+    /* Check the cache first.  Compare through the flag mask: a plain
+       equality test against LOOKUP misses LOOKUP|SPEC_DOTDOT (the ".."
+       resolution in dir-renamed.c), which then falls through to a
+       directory scan that can return a stale answer under churn. */
     cached = diskfs_check_lookup_cache (dp, name);
   else
     cached = 0;
@@ -239,9 +242,10 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 	    }
 	}
 
-      if ((l_flags == LOOKUP || l_flags == CREATE) && !err && np)
+      if (((l_flags & ~SPEC_DOTDOT) == LOOKUP
+	   || (l_flags & ~SPEC_DOTDOT) == CREATE) && !err && np)
 	diskfs_enter_lookup_cache (dp, *np, name);
-      else if (l_flags == LOOKUP && err == ENOENT)
+      else if ((l_flags & ~SPEC_DOTDOT) == LOOKUP && err == ENOENT)
 	diskfs_enter_lookup_cache (dp, 0, name);
     }
 

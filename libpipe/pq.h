@@ -59,6 +59,16 @@ struct packet
      PREV is null, we're at the head of the queue, and if NEXT is null, we're
      at the tail.  */
   struct packet *next, *prev;
+
+  /* The queue this packet belongs to while queued, NULL on the freelist.
+     Lets packet_readable_accounting update the queue total without a
+     back-pointer parameter on every packet operation.  Appended at the
+     end of the struct on purpose: the fields above keep their original
+     offsets, so a stale binary (e.g. Debian's fifo) running against a
+     new libpipe.so still sees correct type/source/buf/next/prev; only
+     announcement of queued packets would misbehave.  The accounting
+     fields on struct pq are likewise appended. */
+  struct pq *pq;
 };
 
 #define PACKET_TYPE_ANY		0 /* matches any type of packet */
@@ -226,6 +236,13 @@ struct pq
 {
   struct packet *head, *tail;	/* Packet queue */
   struct packet *free;		/* Free packets */
+  /* Cached readable accounting (DATA-type bytes only), maintained
+     under the owning pipe's lock by pq_queue/pq_dequeue and the
+     packet_write/packet_fetch hooks below.  Invariants are in
+     pipe.h (pipe_readable). */
+  size_t data_readable;
+  /* Number of packets currently on the freelist. */
+  size_t num_free;
 };
 
 /* Pushes a new packet of type TYPE and source SOURCE, and returns it, or

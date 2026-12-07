@@ -41,15 +41,24 @@ pq_create (struct pq **pq)
 
   (*pq)->head = (*pq)->tail = 0;
   (*pq)->free = 0;
+  (*pq)->data_readable = 0;
+  (*pq)->num_free = 0;
 
   return 0;
 }
 
-/* Free every packet (and its contents) in the linked list rooted at HEAD.  */
+/* Cap on the packet freelist: a pipe that once saw a burst should not
+   retain packet objects forever.  Excess packets are freed eagerly in
+   pq_dequeue instead. */
+#define PQ_FREE_MAX 64
+
+/* Free every packet (and its contents) in the linked list rooted at HEAD.
+   Iterative: the freelist can be long after a burst, and recursion would
+   consume stack proportional to its length. */
 static void
 free_packets (struct packet *head)
 {
-  if (head)
+  while (head)
     {
       struct packet *next = head->next;
       if (head->ports)
@@ -62,8 +71,25 @@ free_packets (struct packet *head)
 	    free (head->buf);
 	}
       free (head);
-      free_packets (next);
+      head = next;
     }
+}
+
+/* Free a single packet (and its contents).  Its ports/source must already
+   have been dealt with by the caller. */
+static void
+free_packet (struct packet *packet)
+{
+  if (packet->ports)
+    free (packet->ports);
+  if (packet->buf_len > 0)
+    {
+      if (packet->buf_vm_alloced)
+	munmap (packet->buf, packet->buf_len);
+      else
+	free (packet->buf);
+    }
+  free (packet);
 }
 
 /* Frees PQ and any resources it holds, including deallocating any ports in
@@ -95,13 +121,31 @@ pq_dequeue (struct pq *pq)
   if (packet->source)
     pipe_dealloc_addr (packet->source);
 
+  /* Keep the cached readable accounting in step: a dequeued packet's
+     unread bytes stop being readable. */
+  {
+    size_t readable = packet->buf_end - packet->buf_start;
+    if (packet->type == PACKET_TYPE_DATA)
+      pq->data_readable -= readable;
+  }
+
   pq->head = packet->next;
-  packet->next = pq->free;
-  pq->free = packet;
   if (pq->head)
     pq->head->prev = 0;
   else
     pq->tail = 0;
+
+  packet->pq = NULL;
+  if (pq->num_free >= PQ_FREE_MAX)
+    /* Freelist cap (see PQ_FREE_MAX): free the excess packet outright
+       instead of retaining it indefinitely. */
+    free_packet (packet);
+  else
+    {
+      packet->next = pq->free;
+      pq->free = packet;
+      pq->num_free++;
+    }
 
   return 1;
 }
@@ -133,13 +177,17 @@ pq_queue (struct pq *pq, unsigned type, void *source)
       packet->buf_vm_alloced = 0;
     }
   else
-    pq->free = packet->next;
+    {
+      pq->free = packet->next;
+      pq->num_free--;
+    }
 
   packet->num_ports = 0;
   packet->buf_start = packet->buf_end = packet->buf;
 
   packet->type = type;
   packet->source = source;
+  packet->pq = pq;
   packet->next = 0;
   packet->prev = pq->tail;
   if (pq->tail)
@@ -342,9 +390,16 @@ packet_write (struct packet *packet,
   if (err)
     return err;
 
-  /* Add the new data.  */
+  /* Add the new data. */
   memcpy (packet->buf_end, data, data_len);
   packet->buf_end += data_len;
+  /* A queued packet's new bytes are readable; keep the queue totals in
+     step (freelist packets have no queue and are not counted). */
+  if (packet->pq)
+    {
+      if (packet->type == PACKET_TYPE_DATA)
+	packet->pq->data_readable += data_len;
+    }
   if (amount != NULL)
     *amount = data_len;
 
@@ -361,6 +416,10 @@ packet_fetch (struct packet *packet,
 {
   char *start = packet->buf_start;
   char *end = packet->buf_end;
+  /* Bytes this packet will lose if REMOVE: recomputed at the end from
+     buf_start so the vm-direct branch's page rounding is accounted
+     exactly, not just the requested amount. */
+  char *old_start = start;
 
   if (amount > end - start)
     amount = end - start;
@@ -441,6 +500,22 @@ packet_fetch (struct packet *packet,
 	  if (remove)
 	    packet->buf_start = start;
 	}
+    }
+  /* Charge the queue accounting for exactly the bytes consumed above,
+     clamped to what the packet actually held: the vm-direct branch
+     rounds buf_start/buf_end up to whole pages, which can overshoot
+     the readable range (buf_end past buf+buf_len) and would underflow
+     the size_t totals.  Derive the delta from buf_start but clamp to
+     the pre-fetch readable length.  Peeks and freelist packets are
+     not charged. */
+  if (remove && packet->pq)
+    {
+      size_t held = end - old_start;
+      size_t consumed = packet->buf_start - old_start;
+      if (consumed > held)
+	consumed = held;
+      if (packet->type == PACKET_TYPE_DATA)
+	packet->pq->data_readable -= consumed;
     }
   *data_len = amount;
 

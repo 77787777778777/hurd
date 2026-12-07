@@ -201,6 +201,7 @@ void proc_death_notify (struct proc *);
 void complete_proc (struct proc *, pid_t);
 
 void leave_pgrp (struct proc *);
+void leave_pgrp_quiet (struct proc *);
 void join_pgrp (struct proc *);
 void boot_setsid (struct proc *);
 

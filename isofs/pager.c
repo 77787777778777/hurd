@@ -373,8 +373,9 @@ diskfs_shutdown_pager (void)
 }
 
 /* Sync all the pagers. */
-void
+error_t
 diskfs_sync_everything (int wait)
 {
   /* ditto */
+  return 0;
 }

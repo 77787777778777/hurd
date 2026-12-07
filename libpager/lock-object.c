@@ -21,7 +21,7 @@
    SIZE, SHOULD_RETURN, SHOULD_FLUSH, and LOCK_VALUE are as for
    memory_object_lock_request.  If SYNC is set, then wait for the
    operation to fully complete before returning.  */
-void
+error_t
 _pager_lock_object (struct pager *p, 
 		    vm_offset_t offset,
 		    vm_size_t size,
@@ -37,7 +37,7 @@ _pager_lock_object (struct pager *p,
   if (p->pager_state != NORMAL)
     {
       pthread_mutex_unlock (&p->interlock);
-      return;
+      return EOPNOTSUPP;
     }
 
   if (sync)
@@ -56,6 +56,7 @@ _pager_lock_object (struct pager *p,
 	  lr->start = offset;
 	  lr->end = offset + size;
 	  lr->pending_writes = 0;
+	  lr->error = 0;
 	  lr->locks_pending = 1;
 	  lr->threads_waiting = 1;
 	  lr->next = p->lock_requests;
@@ -72,10 +73,20 @@ _pager_lock_object (struct pager *p,
 			      sync ? p->port.port_right : MACH_PORT_NULL);
   pthread_mutex_lock (&p->interlock);
   
+  error_t err = 0;
+
   if (sync)
     {
       while (lr->locks_pending || lr->pending_writes)
 	pthread_cond_wait (&p->wakeup, &p->interlock);
+
+      /* Threads coalesced onto the same range share lr->error (first
+	 failure wins for all of them).  A late joiner can therefore
+	 inherit an earlier waiter's writeback failure even if its own
+	 lock request completed cleanly: conservative (fails safe,
+	 never reports false success), at the cost of a spurious
+	 error for a redundant sync. */
+      err = lr->error;
   
       if (! --lr->threads_waiting)
 	{
@@ -105,4 +116,5 @@ _pager_lock_object (struct pager *p,
     }
 
   pthread_mutex_unlock (&p->interlock);
+  return err;
 }

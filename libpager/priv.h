@@ -76,6 +76,10 @@ struct lock_request
   int pending_writes;
   int locks_pending;
   int threads_waiting;
+  /* First writeback error seen by a write overlapping this request,
+     or 0.  _pager_do_write_request records it while holding
+     interlock; a waiting _pager_lock_object returns it. */
+  error_t error;
 };
 
 struct attribute_request
@@ -138,8 +142,8 @@ void _pager_mark_next_request_error (struct pager *, vm_address_t,
 				     vm_size_t, error_t);
 void _pager_mark_object_error (struct pager *, vm_address_t,
 			       vm_size_t, error_t);
-void _pager_lock_object (struct pager *, vm_offset_t, vm_size_t, int, int,
-			 vm_prot_t, int);
+error_t _pager_lock_object (struct pager *, vm_offset_t, vm_size_t, int, int,
+			     vm_prot_t, int);
 void _pager_free_structure (struct pager *);
 void _pager_clean (void *arg);
 void _pager_real_dropweak (void *arg);

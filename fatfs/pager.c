@@ -954,19 +954,30 @@ diskfs_shutdown_pager (void)
 }
 
 /* Sync all the pagers. */
-void
+error_t
 diskfs_sync_everything (int wait)
 {
+  error_t first_err = 0;
+
   error_t sync_one (void *v_p)
     {
       struct pager *p = v_p;
-      pager_sync (p, wait);
+      error_t err = pager_sync (p, wait);
+
+      if (err && !first_err)
+	first_err = err;
       return 0;
     }
 
   write_all_disknodes ();
   ports_bucket_iterate (file_pager_bucket, sync_one);
-  pager_sync (diskfs_disk_pager, wait);
+  {
+    error_t err = pager_sync (diskfs_disk_pager, wait);
+
+    if (err && !first_err)
+      first_err = err;
+  }
+  return first_err;
 }
 
 static void

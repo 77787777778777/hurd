@@ -117,10 +117,11 @@ pokel_add (struct pokel *pokel, void *loc, vm_size_t length)
 
 /* Move all pending pokes from POKEL into its free list.  If SYNC is true,
    otherwise do nothing.  */
-static void
+static error_t
 _pokel_exec (struct pokel *pokel, int sync, int wait)
 {
   struct poke *pl, *pokes, *last = NULL;
+  error_t err = 0;
   
   pthread_spin_lock (&pokel->lock);
   pokes = pokel->pokes;
@@ -131,8 +132,12 @@ _pokel_exec (struct pokel *pokel, int sync, int wait)
     {
       if (sync)
 	{
+	  error_t serr;
+
 	  ext2_debug ("syncing 0x%lx[%ul]", pl->offset, pl->length);
-	  pager_sync_some (pokel->pager, pl->offset, pl->length, wait);
+	  serr = pager_sync_some (pokel->pager, pl->offset, pl->length, wait);
+	  if (serr && !err)
+	    err = serr;
 	}
 
       if (pokel->image == disk_cache)
@@ -151,13 +156,15 @@ _pokel_exec (struct pokel *pokel, int sync, int wait)
       pokel->free_pokes = pokes;
       pthread_spin_unlock (&pokel->lock);
     }
+
+  return err;
 }
 
 /* Sync all the modified pieces of disk */
-void
+error_t
 pokel_sync (struct pokel *pokel, int wait)
 {
-  _pokel_exec (pokel, 1, wait);
+  return _pokel_exec (pokel, 1, wait);
 }
 
 /* Flush (that is, drop on the ground) all pending pokes in POKEL.  */

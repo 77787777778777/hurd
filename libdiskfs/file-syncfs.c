@@ -25,12 +25,13 @@ diskfs_S_file_syncfs (struct protid *cred,
 		      int wait,
 		      int dochildren)
 {
+  error_t err = 0;
+
   if (!cred)
     return EOPNOTSUPP;
 
   if (dochildren)
     {
-      error_t err;
       char *n = NULL;
       size_t n_len = 0;
       mach_port_t *c;
@@ -42,11 +43,14 @@ diskfs_S_file_syncfs (struct protid *cred,
       free(n);
 
       for (i = 0; i < c_count; i++)
-	fsys_syncfs (c[i], wait, 1);
+	{
+	  error_t cerr = fsys_syncfs (c[i], wait, 1);
+
+	  if (cerr && !err)
+	    err = cerr;
+	}
 
       free(c);
-      if (err)
-	return err;
     }
 
   if (diskfs_synchronous)
@@ -54,9 +58,19 @@ diskfs_S_file_syncfs (struct protid *cred,
 
   if (! diskfs_readonly)
     {
-      diskfs_sync_everything (wait);
-      diskfs_set_hypermetadata (wait, 0);
+      /* First error wins: a child translator failure recorded above
+	 must not be overwritten by a successful sync of this
+	 filesystem, and hypermetadata is only marked clean when every
+	 sync in the tree succeeded. */
+      error_t serr = diskfs_sync_everything (wait);
+
+      if (serr && !err)
+	err = serr;
+      else if (!err)
+	err = diskfs_set_hypermetadata (wait, 0);
+      if (err)
+	return err;
     }
 
-  return 0;
+  return err;
 }

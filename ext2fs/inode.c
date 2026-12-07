@@ -624,7 +624,10 @@ diskfs_write_disknode (struct node *np, int wait)
 
   if (wait)
     {
-      sync_global_ptr (di, 1);
+      error_t serr = sync_global_ptr (di, 1);
+
+      if (serr)
+        ext2_warning ("inode write failed: %s", strerror (serr));
       err = store_sync (store);
       /* Ignore EOPNOTSUPP (drivers), but warn on real I/O errors */
       if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)

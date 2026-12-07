@@ -94,7 +94,7 @@ void pokel_finalize (struct pokel *pokel);
 void pokel_add (struct pokel *pokel, void *loc, vm_size_t length);
 
 /* Sync all the modified pieces of disk */
-void pokel_sync (struct pokel *pokel, int wait);
+error_t pokel_sync (struct pokel *pokel, int wait);
 
 /* Flush (that is, drop on the ground) all pending pokes in POKEL.  */
 void pokel_flush (struct pokel *pokel);
@@ -569,11 +569,11 @@ extern pthread_spinlock_t modified_global_blocks_lock;
    implementation is provided in 'xinl.c'.  */
 extern int global_block_modified (block_t block);
 extern void record_global_poke (void *ptr);
-extern void sync_global_ptr (void *bptr, int wait);
+extern error_t sync_global_ptr (void *bptr, int wait);
 extern void flush_global_ptr (void *ptr, int wait);
 extern void record_indir_poke (struct node *node, void *ptr);
-extern void sync_global (int wait);
-extern void pokel_sync_or_release (struct pokel *pokel, int wait);
+extern error_t sync_global (int wait);
+extern error_t pokel_sync_or_release (struct pokel *pokel, int wait);
 extern void alloc_sync (struct node *np);
 
 #if defined(__USE_EXTERN_INLINES) || defined(EXT2FS_DEFINE_EI)
@@ -618,7 +618,7 @@ record_global_poke (void *ptr)
 }
 
 /* This syncs a modification to a non-file block.  */
-EXT2FS_EI void
+EXT2FS_EI error_t
 sync_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
@@ -627,8 +627,8 @@ sync_global_ptr (void *ptr, int wait)
   ext2_debug ("(%p -> %u)", ptr, block);
   global_block_modified (block);
   _disk_cache_block_deref (block_ptr);
-  pager_sync_some (diskfs_disk_pager,
-		   block_ptr - disk_cache, block_size, wait);
+  return pager_sync_some (diskfs_disk_pager,
+			  block_ptr - disk_cache, block_size, wait);
 }
 
 /* This drops data of non-file block.  */
@@ -661,23 +661,25 @@ record_indir_poke (struct node *node, void *ptr)
 
 /* ---------------------------------------------------------------- */
 
-EXT2FS_EI void
+EXT2FS_EI error_t
 sync_global (int wait)
 {
   ext2_debug ("%d", wait);
-  pokel_sync (&global_pokel, wait);
+  return pokel_sync (&global_pokel, wait);
 }
 
 /* Write POKEL's blocks home, or with a journal just release them: a
    commit makes them durable and checkpointing writes them home, so
    syncing their pages would only have the journal intercept them.  */
-EXT2FS_EI void
+EXT2FS_EI error_t
 pokel_sync_or_release (struct pokel *pokel, int wait)
 {
   if (ext2_journal)
-    pokel_flush (pokel);
-  else
-    pokel_sync (pokel, wait);
+    {
+      pokel_flush (pokel);
+      return 0;
+    }
+  return pokel_sync (pokel, wait);
 }
 
 /* Sync all allocation information and node NP if diskfs_synchronous.

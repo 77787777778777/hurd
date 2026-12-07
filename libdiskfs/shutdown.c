@@ -71,8 +71,20 @@ diskfs_shutdown (int flags)
 
   /* Write everything out and set "clean" state.  Even if we don't in fact
      shut down now, this has the nice effect that a disk that has not been
-     written for a long time will not need checking after a crash.  */
-  diskfs_sync_everything (1);
+     written for a long time will not need checking after a crash.  On a
+     writeback error, fail the goaway without marking clean: claiming
+     clean over unwritten data hides exactly the corruption fsck exists
+     to find. */
+  err = diskfs_sync_everything (1);
+  if (err)
+    {
+      /* The goaway is abandoned: resume RPCs inhibited above so the
+	 filesystem keeps serving instead of wedging with protid RPCs
+	 suspended, matching the EBUSY path below. */
+      ports_resume_class_rpcs (diskfs_protid_class);
+      pthread_rwlock_unlock (&diskfs_fsys_lock);
+      return err;
+    }
   diskfs_set_hypermetadata (1, 1);
   _diskfs_diskdirty = 0;
 

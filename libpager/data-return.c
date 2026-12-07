@@ -265,6 +265,40 @@ _pager_do_write_request (struct pager *p,
       pm_entries[i] &= ~(PM_PAGINGOUT | PM_PAGEINWAIT | PM_WRITEWAIT);
     }
 
+  /* Remember the first failed page inside each overlapping lock
+     request's range, so a synchronous caller (syncfs) learns that
+     its data did not reach the backing store instead of believing
+     a clean return.  Pages are only marked PM_INVALID for later
+     readers otherwise; nothing told the syncer.  Only pages within
+     [lr->start, lr->end) count: the kernel may batch adjacent ranges
+     into one writeback, and a sync of one range must not inherit
+     another range's failure.  Backend errors here are raw Mach /
+     errno codes from pager_write_page(s), unlike the normalized
+     ENOSPC/EIO/EDQUOT set _pager_page_errors[] reports to readers;
+     normalize the same way so sync callers get a usable errno. */
+  for (ll = lock_list; ll; ll = ll->next)
+    if (!ll->lr->error)
+      for (i = 0; i < npages; i++)
+	{
+	  vm_offset_t page_off = offset + i * vm_page_size;
+
+	  if (pagerrs[i] && !(omitdata & (1U << i))
+	      && page_off >= ll->lr->start && page_off < ll->lr->end)
+	    {
+	      switch (pagerrs[i])
+		{
+		case ENOSPC:
+		case EDQUOT:
+		  ll->lr->error = pagerrs[i];
+		  break;
+		default:
+		  ll->lr->error = EIO;
+		  break;
+		}
+	      break;
+	    }
+	}
+
   for (ll = lock_list; ll; ll = ll->next)
     if (!--ll->lr->pending_writes && !ll->lr->locks_pending)
       wakeup = 1;

@@ -91,9 +91,12 @@ diskfs_set_readonly (int readonly)
 	      if (!err)
 		/* Sync */
 		{
-		  diskfs_sync_everything (1);
-		  diskfs_set_hypermetadata (1, 1);
-		  _diskfs_diskdirty = 0;
+		  err = diskfs_sync_everything (1);
+		  if (!err)
+		    {
+		      diskfs_set_hypermetadata (1, 1);
+		      _diskfs_diskdirty = 0;
+		    }
 		}
 	    }
 

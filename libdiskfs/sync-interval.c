@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <hurd/fsys.h>
+#include <error.h>
 
 #include "priv.h"
 
@@ -123,8 +124,12 @@ periodic_sync (void *arg)
 		 will have held the lock while it did its work.  */
 	      if (_diskfs_diskdirty)
 		{
-		  diskfs_sync_everything (0);
-		  diskfs_set_hypermetadata (0, 0);
+		  error_t err = diskfs_sync_everything (0);
+
+		  if (!err)
+		    diskfs_set_hypermetadata (0, 0);
+		  else
+		    error (0, err, "periodic sync failed");
 		}
 	      pthread_rwlock_unlock (&diskfs_fsys_lock);
 	    }

@@ -86,9 +86,10 @@ diskfs_set_hypermetadata (int wait, int clean)
   return 0;
 }
 
-void
+error_t
 diskfs_sync_everything (int wait)
 {
+  return 0;
 }
 
 error_t

@@ -91,6 +91,33 @@ lookup_dev_by_name (const char *name)
   return vdev;
 }
 
+/* Return whether a virtual device owns ETH_ADDR.  Used to keep
+   locally-addressed frames off the upstream link (see
+   ds_device_write in device_impl.c).  Returning a boolean rather
+   than a device pointer avoids exposing the list-node lifetime
+   rules of lookup_dev_by_name: the caller must not dereference
+   the result after the lock is dropped, because a device can be
+   destroyed when its last port goes away.  The comparison runs
+   under dev_list_lock, so it sees a coherent if_address even
+   though vdev_setstat (NET_ADDRESS) can rewrite it.  */
+int
+lookup_dev_by_addr (const unsigned char *eth_addr)
+{
+  struct vether_device *vdev;
+  int found = 0;
+  pthread_mutex_lock (&dev_list_lock);
+  for (vdev = dev_head; vdev; vdev = vdev->next)
+    {
+      if (memcmp (vdev->if_address, eth_addr, ETH_ALEN) == 0)
+	{
+	  found = 1;
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&dev_list_lock);
+  return found;
+}
+
 int
 foreach_dev_do (int (func) (struct vether_device *))
 {

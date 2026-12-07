@@ -138,7 +138,11 @@ S_io_readable (struct sock_user *user, vm_size_t *amount)
     }
   else if (!err)
     {
-      *amount = pipe_readable (user->sock->read_pipe, 1);
+      /* Use the locked pipe returned by the acquire, not sock->read_pipe:
+	 the latter needs sock->lock for lifetime, the former is already
+	 locked and ref'd.  (Equivalent today, but immune to dropping the
+	 lock earlier in a refactor.) */
+      *amount = pipe_readable (pipe, 1);
       pipe_release_reader (pipe);
     }
 
@@ -315,6 +319,7 @@ S_io_stat (struct sock_user *user, struct stat *st)
 {
   struct sock *sock;
   struct pipe *rpipe, *wpipe;
+  error_t err = 0;
 
   if (!user)
     return EOPNOTSUPP;
@@ -332,31 +337,60 @@ S_io_stat (struct sock_user *user, struct stat *st)
   st->st_uid = sock->uid;
   st->st_gid = sock->gid;
 
-  pthread_mutex_lock (&sock->lock);	/* Make sure the pipes don't go away...  */
-
+  /* Snapshot the pipes under sock->lock, taking a reader/writer ref on
+     each so the pipe stays alive after the lock is dropped.  The old
+     code held sock->lock across both pipe locks (and the port
+     allocation), so a thread blocked on a contended pipe lock also
+     blocked every other socket operation needing sock->lock.  The id
+     port is allocated outside sock->lock (concurrent allocators race,
+     losers destroy their port) so sock->lock is never held across the
+     allocation either. */
+  pthread_mutex_lock (&sock->lock);
   if (sock->id == MACH_PORT_NULL)
     {
-      error_t err = mach_port_allocate (mach_task_self (),
-					MACH_PORT_RIGHT_RECEIVE, &sock->id);
+      mach_port_t new_id;
+      pthread_mutex_unlock (&sock->lock);
+      err = mach_port_allocate (mach_task_self (),
+				MACH_PORT_RIGHT_RECEIVE, &new_id);
       if (err)
-	{
-	  pthread_mutex_unlock (&sock->lock);
-	  return err;
-	}
+	return err;
+      pthread_mutex_lock (&sock->lock);
+      if (sock->id == MACH_PORT_NULL)
+	sock->id = new_id;
+      else
+	mach_port_destroy (mach_task_self (), new_id);
     }
 
   st->st_ino = sock->id;
 
   rpipe = sock->read_pipe;
   wpipe = sock->write_pipe;
+  /* Pin both pipes with full refs (add = acquire + unlock) while still
+     under sock->lock, then drop sock->lock and snapshot each pipe under
+     its own lock, one at a time.  Holding both pipe locks at once (as
+     before) inverts pipe_pair_select's rpipe->wpipe ordering (ABBA);
+     holding only the rpipe lock until after sock->lock was dropped
+     left a window where a concurrent shutdown could detach+destroy
+     wpipe before its ref was taken.  Full refs close both windows:
+     the pipes cannot be freed while the count is held, regardless of
+     detach order, and no two pipe locks are ever held together. */
+  if (rpipe)
+    pipe_add_reader (rpipe);
+  if (wpipe)
+    pipe_add_writer (wpipe);
+
+  copy_time (&sock->change_time, &st->st_ctim.tv_sec, &st->st_ctim.tv_nsec);
+
+  pthread_mutex_unlock (&sock->lock);
 
   if (rpipe)
     {
       pthread_mutex_lock (&rpipe->lock);
       copy_time (&rpipe->read_time, &st->st_atim.tv_sec, &st->st_atim.tv_nsec);
-      /* This seems useful.  */
+      /* This seems useful. */
       st->st_size = pipe_readable (rpipe, 1);
       pthread_mutex_unlock (&rpipe->lock);
+      pipe_remove_reader (rpipe);
     }
 
   if (wpipe)
@@ -364,11 +398,8 @@ S_io_stat (struct sock_user *user, struct stat *st)
       pthread_mutex_lock (&wpipe->lock);
       copy_time (&wpipe->write_time, &st->st_mtim.tv_sec, &st->st_mtim.tv_nsec);
       pthread_mutex_unlock (&wpipe->lock);
+      pipe_remove_writer (wpipe);
     }
-
-  copy_time (&sock->change_time, &st->st_ctim.tv_sec, &st->st_ctim.tv_nsec);
-
-  pthread_mutex_unlock (&sock->lock);
 
   return 0;
 }

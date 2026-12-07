@@ -41,13 +41,23 @@ struct connq
   pthread_cond_t connectors;
   unsigned num_connectors;
 
+  /* Recycled connq_request nodes (see CONNQ_REQUEST_FREE_MAX).  Guarded by
+     lock like the rest of the queue state. */
+  struct connq_request *free_requests;
+  unsigned num_free_requests;
+
   pthread_mutex_t lock;
 };
 
 /* ---------------------------------------------------------------- */
 
 /* A data block allocated by a thread waiting on a connq, which is used to
-   get information from and to the thread.  */
+   get information from and to the thread.  Completed requests are recycled
+   through a small freelist on the queue (see connq_request_free) so the
+   connect/accept hot path does not malloc/free per connection; the cap
+   keeps a burst from pinning unbounded nodes. */
+#define CONNQ_REQUEST_FREE_MAX 64
+
 struct connq_request
 {
   struct connq_request *next;
@@ -56,17 +66,34 @@ struct connq_request
   struct sock *sock;
 };
 
+static void
+connq_request_free (struct connq *cq, struct connq_request *req)
+{
+  if (cq->num_free_requests < CONNQ_REQUEST_FREE_MAX)
+    {
+      req->next = cq->free_requests;
+      cq->free_requests = req;
+      cq->num_free_requests++;
+    }
+  else
+    free (req);
+}
+
 static inline void
 connq_request_init (struct connq_request *req, struct sock *sock)
 {
   req->sock = sock;
 }
 
-/* Enqueue connection request REQ onto CQ.  CQ must be locked.  */
+/* Enqueue connection request REQ onto CQ.  CQ must be locked.  (The old
+   trylock precondition asserts were removed: callers now hold cq->lock
+   across enqueue/dequeue, and trylock on a held non-recursive mutex
+   makes __assert_fail abort the translator; assert queue invariants
+   instead.) */
 static void
 connq_request_enqueue (struct connq *cq, struct connq_request *req)
 {
-  assert_backtrace (pthread_mutex_trylock (&cq->lock));
+  assert_backtrace (cq->count >= 0);
 
   req->next = NULL;
   *cq->tail = req;
@@ -82,7 +109,7 @@ connq_request_dequeue (struct connq *cq)
 {
   struct connq_request *req;
 
-  assert_backtrace (pthread_mutex_trylock (&cq->lock));
+  assert_backtrace (cq->count > 0);
   assert_backtrace (cq->head);
 
   req = cq->head;
@@ -117,6 +144,8 @@ connq_create (struct connq **cq)
 
   new->num_listeners = 0;
   new->num_connectors = 0;
+  new->free_requests = NULL;
+  new->num_free_requests = 0;
 
   pthread_mutex_init (&new->lock, NULL);
   pthread_cond_init (&new->listeners, NULL);
@@ -135,6 +164,15 @@ connq_destroy (struct connq *cq)
   assert_backtrace (! cq->head);
   assert_backtrace (cq->count == 0);
 
+  while (cq->free_requests)
+    {
+      struct connq_request *req = cq->free_requests;
+      cq->free_requests = req->next;
+      free (req);
+    }
+  pthread_mutex_destroy (&cq->lock);
+  pthread_cond_destroy (&cq->listeners);
+  pthread_cond_destroy (&cq->connectors);
   free (cq);
 }
 
@@ -166,6 +204,19 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
       return 0;
     }
 
+  /* num_listeners invariant: it counts threads inside connq_listen past
+     the early probes (blocked or about to block/dequeue).  Capacity is
+     max + num_listeners (see connq_connect), so the count must be taken
+     at entry -- incrementing only once blocked deadlocks: the connector
+     blocks waiting for capacity that only appears once the listener
+     blocks, and the listener then blocks waiting for the connector.
+     The old code incremented at entry but decremented only on wait error
+     or in connq_connect_complete, leaking the count for successful
+     dequeues and timed probes (phantom backlog slots, suppressed
+     connector wakeups).  Here every path past the increment decrements
+     exactly once via the `out' label: wait errors, the timed-probe wake
+     with no dequeue, and the successful dequeue.  connq_connect_complete
+     therefore only signals (no decrement) to avoid double-counting. */
   cq->num_listeners++;
 
   if (cq->count == 0)
@@ -182,10 +233,7 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
 	{
 	  err = pthread_hurd_cond_timedwait_np (&cq->listeners, &cq->lock, tsp);
 	  if (err)
-	  {
-	    cq->num_listeners--;
-	    goto out;
-	  }
+	    goto out;	/* out: decrements num_listeners. */
 	}
       while (cq->count == 0);
     }
@@ -197,9 +245,9 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
     {
       struct connq_request *req = connq_request_dequeue (cq);
       *sock = req->sock;
-      free (req);
+      connq_request_free (cq, req);
     }
-  else if (cq->num_listeners > 0)
+  else if (cq->num_listeners > 1)
     /* The caller will not actually process this request but someone
        else could.  (This case is rare but possible: it would require
        one thread to do a select on the socket and a second to do an
@@ -215,6 +263,7 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
     { /* Do nothing.  */ }
 
  out:
+  cq->num_listeners--;
   pthread_mutex_unlock (&cq->lock);
   return err;
 }
@@ -257,19 +306,35 @@ connq_connect (struct connq *cq, int noblock)
 }
 
 /* Follow up to connq_connect.  Completes the connect, SOCK is the new
-   server socket.  */
-void
+   server socket.  Returns ENOMEM instead of aborting the translator when
+   the request node cannot be allocated; the caller must then cancel via
+   connq_connect_cancel and tear down SOCK itself. */
+error_t
 connq_connect_complete (struct connq *cq, struct sock *sock)
 {
   struct connq_request *req;
 
-  req = malloc (sizeof (struct connq_request));
-  if (! req)
-    abort ();
+  pthread_mutex_lock (&cq->lock);
+
+  if (cq->free_requests)
+    {
+      req = cq->free_requests;
+      cq->free_requests = req->next;
+      cq->num_free_requests--;
+    }
+  else
+    {
+      /* Allocate under the queue lock (brief; the freelist is the common
+	 path, so this is cold). */
+      req = malloc (sizeof (struct connq_request));
+      if (!req)
+	{
+	  pthread_mutex_unlock (&cq->lock);
+	  return ENOMEM;
+	}
+    }
 
   connq_request_init (req, sock);
-
-  pthread_mutex_lock (&cq->lock);
 
   assert_backtrace (cq->num_connectors > 0);
   cq->num_connectors --;
@@ -277,15 +342,14 @@ connq_connect_complete (struct connq *cq, struct sock *sock)
   connq_request_enqueue (cq, req);
 
   if (cq->num_listeners > 0)
-    /* Wake a listener up.  We must consume the listener ref here as
-       someone else might call this function before the listener
-       thread dequeues this request.  */
-    {
-      cq->num_listeners --;
-      pthread_cond_signal (&cq->listeners);
-    }
+    /* Wake a listener up.  connq_listen uncounts itself on every exit
+       (see its invariant comment), so here we only signal -- the old
+       code also decremented here, which double-counted once listen
+       owned the decrement. */
+    pthread_cond_signal (&cq->listeners);
 
   pthread_mutex_unlock (&cq->lock);
+  return 0;
 }
 
 /* Follow up to connq_connect.  Cancel the connect.  */

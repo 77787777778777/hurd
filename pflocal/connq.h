@@ -50,8 +50,9 @@ error_t connq_listen (struct connq *cq, struct timespec *tsp,
 error_t connq_connect (struct connq *cq, int noblock);
 
 /* Follow up to connq_connect.  Completes the connection, SOCK is the
-   new server socket.  */
-void connq_connect_complete (struct connq *cq, struct sock *sock);
+   new server socket.  Returns ENOMEM on allocation failure (instead of
+   aborting); the caller must then cancel and tear down SOCK. */
+error_t connq_connect_complete (struct connq *cq, struct sock *sock);
 
 /* Follow up to connq_connect.  Cancel the connect.  */
 void connq_connect_cancel (struct connq *cq);

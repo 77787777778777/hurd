@@ -142,7 +142,22 @@ S_socket_connect (struct sock_user *user, struct addr *addr)
 			  /* Keep the ref of on the peer for the connection
 			     request in the queue.  */
 			  deref = 0;
-			  connq_connect_complete (peer->listen_queue, server);
+			  err = connq_connect_complete (peer->listen_queue,
+							server);
+			  if (err)
+			    {
+			      /* Allocation failure: the request was not
+				 queued, so tear the server socket down
+				 and let the generic cancel below run.
+				 deref stays 0 because connq_connect_cancel
+				 has not consumed the connector slot yet;
+				 restore it so the peer ref is released. */
+			      sock_shutdown (server,
+					     PFLOCAL_SOCK_SHUTDOWN_READ
+					     | PFLOCAL_SOCK_SHUTDOWN_WRITE);
+			      sock_free (server);
+			      deref = 1;
+			    }
 			}
 		      else
 			sock_free (server);
@@ -198,9 +213,18 @@ S_socket_accept (struct sock_user *user,
 	{
 	  struct addr *peer_addr;
 
-	  /* Release the reference for the connection request in the queue */
-	  sock_deref (sock);
-
+	  /* Set up the accepted endpoint while both sockets are still
+	     pinned, then release the queue-held listener ref.  Refcount
+	     bookkeeping (matching the original code):
+	       - the listening socket's queue ref is released here;
+	       - the peer's queue ref transfers to the new port:
+	         sock_create_port takes its own ref, and the queue ref is
+	         dropped implicitly when the port's ref replaces it (the
+	         original code deliberately did NOT deref peer_sock on
+	         success -- derefing it here frees the accepted socket
+	         under the client, which is why this must not be "fixed"
+	         to look symmetric).  On setup failure neither transfer
+	         happened (or only a port ref), so shutdown + deref both. */
 	  *port_type = MACH_MSG_TYPE_MAKE_SEND;
 	  err = sock_create_port (peer_sock, port);
 	  if (!err)
@@ -210,10 +234,26 @@ S_socket_accept (struct sock_user *user,
 	      *peer_addr_port = ports_get_right (peer_addr);
 	      *peer_addr_port_type = MACH_MSG_TYPE_MAKE_SEND;
 	      ports_port_deref (peer_addr);
+	      /* Release the listening socket's queue ref only; the peer ref
+		 now lives in the returned port (see above). */
+	      sock_deref (sock);
 	    }
 	  else
 	    {
-	      /* TEAR DOWN THE CONNECTION XXX */
+	      /* Setup failed after dequeue.  sock_create_port may have
+		 succeeded (its port then owns a sock ref, released via
+		 sock_user_clean when the undelivered port dies) or failed
+		 (no port ref).  Either way the queue's peer ref is still
+		 ours to release; shutdown's pipe-ref drops are idempotent
+		 (guarded by the shutdown flags), so shutdown + queue-ref
+		 deref is safe whether or not the port ref already freed
+		 the sock via _sock_norefs.  The listener stays alive until
+		 its deref below via its queue ref. */
+	      sock_shutdown (peer_sock,
+			     PFLOCAL_SOCK_SHUTDOWN_READ
+			     | PFLOCAL_SOCK_SHUTDOWN_WRITE);
+	      sock_deref (peer_sock);
+	      sock_deref (sock);
 	    }
 	}
     }

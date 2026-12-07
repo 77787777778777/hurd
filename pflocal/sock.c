@@ -385,10 +385,11 @@ sock_get_addr (struct sock *sock, struct addr **addr)
 
 /* ---------------------------------------------------------------- */
 
-/* We hold this lock before we lock two sockets at once, to prevent someone
-   else trying to lock the same two sockets in the reverse order, resulting
-   in a deadlock.  */
-static pthread_mutex_t socket_pair_lock;
+/* Connect SOCK1 and SOCK2.  The two socket locks are taken in address
+   order (lower address first) instead of under a process-wide lock, so
+   unrelated connects no longer serialize on one mutex; ordering by
+   address is sufficient to prevent the ABBA deadlock the old global lock
+   guarded against, including the self-connect case handled below. */
 
 /* Connect SOCK1 and SOCK2.  */
 error_t
@@ -417,11 +418,21 @@ sock_connect (struct sock *sock1, struct sock *sock2)
     /* Incompatible socket types.  */
     return EOPNOTSUPP;		/* XXX?? */
 
-  pthread_mutex_lock (&socket_pair_lock);
-  pthread_mutex_lock (&sock1->lock);
-  if (sock1 != sock2)
-    /* If SOCK1 == SOCK2, then we get a fifo!  */
-    pthread_mutex_lock (&sock2->lock);
+  /* Lock in address order; SOCK1 == SOCK2 (self-connect, a fifo) takes
+     the lock once.  The connect() helper below only depends on both locks
+     being held, not on which socket was locked first. */
+  if (sock1 == sock2)
+    pthread_mutex_lock (&sock1->lock);
+  else if (sock1 < sock2)
+    {
+      pthread_mutex_lock (&sock1->lock);
+      pthread_mutex_lock (&sock2->lock);
+    }
+  else
+    {
+      pthread_mutex_lock (&sock2->lock);
+      pthread_mutex_lock (&sock1->lock);
+    }
 
   if ((sock1->flags & PFLOCAL_SOCK_CONNECTED) || (sock2->flags & PFLOCAL_SOCK_CONNECTED))
     /* An already-connected socket.  */
@@ -448,7 +459,6 @@ sock_connect (struct sock *sock1, struct sock *sock2)
   if (sock1 != sock2)
     pthread_mutex_unlock (&sock2->lock);
   pthread_mutex_unlock (&sock1->lock);
-  pthread_mutex_unlock (&socket_pair_lock);
 
   if (old_sock1_write_pipe)
     pipe_remove_writer (old_sock1_write_pipe);

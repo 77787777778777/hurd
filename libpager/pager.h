@@ -83,14 +83,14 @@ pager_get_upi (struct pager *p);
 
 /* Sync data from pager PAGER to backing store; wait for
    all the writes to complete iff WAIT is set. */
-void
+error_t
 pager_sync (struct pager *pager,
 	    int wait);
 
 /* Sync some data (starting at START, for LEN bytes) from pager PAGER
    to backing store.  Wait for all the writes to complete iff WAIT is
    set.  */
-void
+error_t
 pager_sync_some (struct pager *pager,
 		 vm_address_t start,
 		 vm_size_t len,
@@ -98,14 +98,14 @@ pager_sync_some (struct pager *pager,
 
 /* Flush data from the kernel for pager PAGER and force any pending
    delayed copies.  Wait for all pages to be flushed iff WAIT is set. */
-void
+error_t
 pager_flush (struct pager *pager,
 	     int wait);
 
 
 /* Flush some data (starting at START, for LEN bytes) for pager PAGER
    from the kernel.  Wait for all pages to be flushed iff WAIT is set.  */
-void
+error_t
 pager_flush_some (struct pager *pager,
 		  vm_address_t start,
 		  vm_size_t len,
@@ -114,7 +114,7 @@ pager_flush_some (struct pager *pager,
 /* Flush data from the kernel for pager PAGER and force any pending
    delayed copies.  Wait for all pages to be flushed iff WAIT is set.
    Have the kernel write back modifications.  */
-void
+error_t
 pager_return (struct pager *pager,
 	      int wait);
 
@@ -122,7 +122,7 @@ pager_return (struct pager *pager,
 /* Flush some data (starting at START, for LEN bytes) for pager PAGER
    from the kernel.  Wait for all pages to be flushed iff WAIT is set.  
    Have the kernel write back modifications. */
-void
+error_t
 pager_return_some (struct pager *pager,
 		   vm_address_t start,
 		   vm_size_t len,

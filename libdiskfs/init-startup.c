@@ -176,9 +176,17 @@ diskfs_S_startup_dosync (mach_port_t handle)
   if (! diskfs_readonly)
     {
       /* First start a sync so that if something goes wrong
-	 we at least get this much done. */
-      diskfs_sync_everything (0);
+	 we at least get this much done.  With wait=0 this only starts
+	 writebacks, so it normally cannot report an error here; the
+	 final synchronous sync below is the authoritative check. */
+      err = diskfs_sync_everything (0);
+      if (err)
+	error (0, err, "warning: initial sync before shutdown failed");
       diskfs_set_hypermetadata (0, 0);
+      /* The error above, if any, is already logged; do not let a
+	 later inhibit failure mask it, and clear it so the final sync
+	 result below is what dosync returns. */
+      err = 0;
 
       pthread_rwlock_wrlock (&diskfs_fsys_lock);
 
@@ -192,10 +200,19 @@ diskfs_S_startup_dosync (mach_port_t handle)
 	     (dtime set, bitmap bit clear) instead of live ones with
 	     nlink==0 that e2fsck flags. */
 	  diskfs_shutdown_free_deleted ();
-	  diskfs_sync_everything (1);
-	  diskfs_set_hypermetadata (1, 1);
+	  err = diskfs_sync_everything (1);
+	  if (err)
+	    /* Do not mark the filesystem clean over data that never
+	       reached the disk.  Still go read-only below: the halt
+	       proceeds, and the next boot's fsck finds the truth. */
+	    error (0, err, "final sync before shutdown failed; "
+		   "filesystem left unclean");
+	  else
+	    {
+	      diskfs_set_hypermetadata (1, 1);
+	      _diskfs_diskdirty = 0;
+	    }
 	  diskfs_journal_shutdown ();
-	  _diskfs_diskdirty = 0;
 
 	  /* XXX: if some application writes something after that, we will
 	   * crash. That is still better than creating pending writes before

@@ -25,6 +25,7 @@
 struct args
 {
   int wait;
+  error_t err;
 };
 
 static error_t
@@ -32,7 +33,12 @@ helper (void *cookie, const char *name, mach_port_t control)
 {
   struct args *args = cookie;
   (void) name;
-  fsys_syncfs (control, args->wait, 1);
+  {
+    error_t err = fsys_syncfs (control, args->wait, 1);
+
+    if (err && !args->err)
+      args->err = err;
+  }
   return 0;
 }
 
@@ -44,7 +50,8 @@ diskfs_S_fsys_syncfs (struct diskfs_control *pi,
 		      int wait,
 		      int children)
 {
-  struct args args = { wait };
+  struct args args = { wait, 0 };
+  error_t err;
 
   if (!pi)
     return EOPNOTSUPP;
@@ -57,12 +64,17 @@ diskfs_S_fsys_syncfs (struct diskfs_control *pi,
   if (diskfs_synchronous)
     wait = 1;
   
+  err = args.err;
   if (! diskfs_readonly)
     {
-      diskfs_sync_everything (wait);
-      diskfs_set_hypermetadata (wait, 0);
+      error_t serr = diskfs_sync_everything (wait);
+
+      if (serr && !err)
+	err = serr;
+      else if (!err)
+	err = diskfs_set_hypermetadata (wait, 0);
     }
 
   pthread_rwlock_unlock (&diskfs_fsys_lock);
-  return 0;
+  return err;
 }

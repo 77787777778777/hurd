@@ -254,12 +254,19 @@ block_getblk (struct node *node, block_t block, int nr, int create, int zero,
       && !ext2_journal)
     {
       /* calls journal_mark_dirty internally */
-      sync_global_ptr (bh, 1);
-      /* We just wrote a new indirect block pointer.
-         If this doesn't hit the platter, the file is corrupt. */
-      error_t err = store_sync (store);
-      if (err && err != EOPNOTSUPP)
-	ext2_warning ("indirect block flush failed: %s", strerror (err));
+      {
+	error_t serr = sync_global_ptr (bh, 1);
+
+	/* We just wrote a new indirect block pointer.
+	   If this doesn't hit the platter, the file is corrupt. */
+	if (serr)
+	  ext2_warning ("indirect block write failed: %s", strerror (serr));
+      }
+      {
+	error_t err = store_sync (store);
+	if (err && err != EOPNOTSUPP)
+	  ext2_warning ("indirect block flush failed: %s", strerror (err));
+      }
     }
   else
     {

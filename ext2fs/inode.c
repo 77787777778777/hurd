@@ -514,9 +514,10 @@ write_node (struct node *np)
 	info->i_flags |= EXT2_IMMUTABLE_FL;
       di->i_flags = htole32 (info->i_flags);
 
-      /* While NP is on the orphan list, i_dtime holds the next orphan's
-	 inode number, and only orphan.c writes it.  */
-      if (!diskfs_node_disknode (np)->on_orphan_list)
+      /* While NP is on the on-disk orphan list (journal only; the
+	 in-memory list exists without one too), i_dtime holds the next
+	 orphan's inode number, and only orphan.c writes it.  */
+      if (!(ext2_journal && diskfs_node_disknode (np)->on_orphan_list))
 	{
 	  if (st->st_mode == 0)
 	    /* Set dtime non-zero to indicate a deleted file. */

@@ -25,7 +25,7 @@ installhdrs = pipe.h pq.h
 SRCS = pq.c dgram.c pipe.c stream.c seqpack.c addr.c pq-funcs.c pipe-funcs.c
 
 OBJS = $(SRCS:.c=.o)
-HURDLIBS= ports
+HURDLIBS= ports shouldbeinlibc
 LDLIBS += -lpthread
 
 include ../Makeconf

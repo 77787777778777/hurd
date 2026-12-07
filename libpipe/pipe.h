@@ -138,35 +138,42 @@ extern error_t pipe_select_writable (struct pipe *pipe, struct timespec *tsp);
 #if defined(__USE_EXTERN_INLINES) || defined(PIPE_DEFINE_EI)
 
 /* Returns the number of characters quickly readable from PIPE.  If DATA_ONLY
-   is true, then `control' packets are ignored.  */
+   is true, then `control' packets are ignored.
+
+   O(1) via cached totals maintained under pipe->lock (see struct pq).
+   DATA_ONLY semantics match the original queue walk, which counted
+   only DATA packets regardless of the flag (the flag there was
+   vestigial; both branches summed data bytes).  Preserving that
+   avoids changing io_readable/stat/write_limit answers for queues
+   containing control bytes: they never counted toward data space. */
 PIPE_EI size_t
 pipe_readable (struct pipe *pipe, int data_only)
 {
-  size_t readable = 0;
   struct pq *pq = pipe->queue;
-  struct packet *packet = pq_head (pq, PACKET_TYPE_ANY, NULL);
-  while (packet)
-    {
-      if (packet->type == PACKET_TYPE_DATA)
-	readable += packet_readable (packet);
-      packet = packet->next;
-    }
-  return readable;
+  (void) data_only;
+  return pq->data_readable;
 }
 
 /* Returns true if there's any data available in PIPE.  If DATA_ONLY is true,
    then `control' packets are ignored.  Note that this is different than
    (pipe_readable (PIPE) > 0) in the case where a control packet containing
-   only ports is present.  */
+   only ports is present.
+
+   O(1) in the common case: the head packet decides (data head, or
+   control head with data_only=0).  Only a control-only prefix with
+   data_only=1 walks, and only until the first DATA packet -- the
+   original semantics, without needing a data-packet counter. */
 PIPE_EI int
 pipe_is_readable (struct pipe *pipe, int data_only)
 {
-  struct pq *pq = pipe->queue;
-  struct packet *packet = pq_head (pq, PACKET_TYPE_ANY, NULL);
-  if (data_only)
-    while (packet && packet->type == PACKET_TYPE_CONTROL)
-      packet = packet->next;
-  return (packet != NULL);
+  struct packet *packet = pipe->queue->head;
+  if (! packet)
+    return 0;
+  if (! data_only || packet->type == PACKET_TYPE_DATA)
+    return 1;
+  while (packet && packet->type == PACKET_TYPE_CONTROL)
+    packet = packet->next;
+  return packet != NULL;
 }
 
 /* Waits for PIPE to be readable, or an error to occur.  If NOBLOCK is true,
@@ -243,7 +250,12 @@ pipe_select_writable (struct pipe *pipe, struct timespec *tsp)
   while (! (pipe->flags & PIPE_BROKEN)
 	 && pipe_readable (pipe, 1) >= pipe->write_limit)
     {
-      err = pthread_hurd_cond_timedwait_np (&pipe->pending_writes,
+      /* Wait on pending_write_selects, not pending_writes (the plain
+	 writer condvar): the two waiter classes have different wakeup
+	 conditions, and _pipe_wake_writers already broadcasts both.  Waiting
+	 on the writer condvar meant every writer wakeup also stirred select
+	 waiters that then had to re-test and re-block. */
+      err = pthread_hurd_cond_timedwait_np (&pipe->pending_write_selects,
 					    &pipe->lock, tsp);
       if (err)
 	break;

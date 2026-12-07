@@ -22,18 +22,47 @@
 #include <assert-backtrace.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include <mach/time_value.h>
 #include <mach/mach_host.h>
+#include <maptime.h>
 
 #include <hurd/hurd_types.h>
 
 #include "pipe.h"
 
-static inline void
-timestamp (time_value_t *stamp)
+/* Per-message read_time/write_time stamps.  The original code called
+   host_get_time() (a Mach RPC) on every successful send/recv piece.
+   The mapped-time page gives lockless in-process wall time (the same
+   mechanism libdiskfs/libnetfs/eth-multiplexer use for stat times):
+   maptime_read() is a few volatile loads, no RPC, no cache freshness
+   problem after idle gaps.  Mapping is lazy (pthread_once) via
+   /dev/time with Mach-device fallback; if both fail, fall back to
+   host_get_time() so timestamps still work without /dev/time. */
+static volatile struct mapped_time_value *pipe_mtime;
+static pthread_once_t pipe_mtime_once = PTHREAD_ONCE_INIT;
+
+static void
+pipe_mtime_init (void)
 {
-  host_get_time (mach_host_self (), stamp);
+  if (maptime_map (0, NULL, &pipe_mtime))
+    maptime_map (1, NULL, &pipe_mtime);
+}
+
+static inline void
+pipe_timestamp (time_value_t *stamp)
+{
+  pthread_once (&pipe_mtime_once, pipe_mtime_init);
+  if (pipe_mtime)
+    {
+      struct timeval tv;
+      maptime_read (pipe_mtime, &tv);
+      stamp->seconds = tv.tv_sec;
+      stamp->microseconds = tv.tv_usec;
+    }
+  else
+    host_get_time (mach_host_self (), stamp);
 }
 
 /* Hold this lock before attempting to lock multiple pipes. */
@@ -48,6 +77,7 @@ error_t
 pipe_create (struct pipe_class *class, struct pipe **pipe)
 {
   struct pipe *new = malloc (sizeof (struct pipe));
+  error_t err;
 
   if (new == NULL)
     return ENOMEM;
@@ -69,7 +99,21 @@ pipe_create (struct pipe_class *class, struct pipe **pipe)
   new->pending_selects = NULL;
   pthread_mutex_init (&new->lock, NULL);
 
-  pq_create (&new->queue);
+  err = pq_create (&new->queue);
+  if (err)
+    {
+      struct pipe tmp = *new;
+      /* pq_create failed: no queue exists yet, so free the struct and
+	 sync objects directly instead of via pipe_free (which would
+	 dereference the queue). */
+      pthread_cond_destroy (&tmp.pending_reads);
+      pthread_cond_destroy (&tmp.pending_read_selects);
+      pthread_cond_destroy (&tmp.pending_writes);
+      pthread_cond_destroy (&tmp.pending_write_selects);
+      pthread_mutex_destroy (&tmp.lock);
+      free (new);
+      return err;
+    }
 
   if (! pipe_is_connless (new))
     new->flags |= PIPE_BROKEN;
@@ -78,11 +122,22 @@ pipe_create (struct pipe_class *class, struct pipe **pipe)
   return 0;
 }
 
-/* Free PIPE and any resources it holds.  */
+/* Free PIPE and any resources it holds.  The caller must guarantee no
+   thread is waiting on PIPE's condition variables (the reader/writer
+   refcounts hitting zero is the normal proof).  PIPE may still be
+   locked (_pipe_no_readers/_pipe_no_writers call here with it held);
+   destroying a locked mutex is undefined, so unlock first.  Unlocking
+   is safe: refcounts are zero, so no new user can appear. */
 void
 pipe_free (struct pipe *pipe)
 {
   pq_free (pipe->queue);
+  pthread_mutex_unlock (&pipe->lock);
+  pthread_cond_destroy (&pipe->pending_reads);
+  pthread_cond_destroy (&pipe->pending_read_selects);
+  pthread_cond_destroy (&pipe->pending_writes);
+  pthread_cond_destroy (&pipe->pending_write_selects);
+  pthread_mutex_destroy (&pipe->lock);
   free (pipe);
 }
 
@@ -203,21 +258,27 @@ void _pipe_no_writers (struct pipe *pipe)
 }
 
 /* Take any actions necessary when PIPE's writer can proceed.
-   PIPE should be locked. */
+   PIPE should be locked on entry and is left locked. */
 void _pipe_wake_writers (struct pipe *pipe)
 {
-  pthread_cond_broadcast (&pipe->pending_writes);
-  pthread_mutex_unlock (&pipe->lock);
+  /* Wake plain writers first, without the unlock/relock dance the old
+     code did: the unlock existed so woken writers could grab the lock
+     before the select wakeups below, but it also let arbitrary state
+     change in between and cost two extra lock acquisitions under the
+     caller's lock.  pthread_cond_broadcast while holding the lock is
+     correct -- waiters re-acquire when the caller unlocks (pipe_recv and
+     the SO_SNDBUF/SO_RCVBUF paths all unlock right after this).
 
-  pthread_mutex_lock (&pipe->lock);	/* Get back the lock on PIPE.  */
-  /* Only wakeup selects if there's still writing space available.  */
-  if (pipe_readable (pipe, 1) < pipe->write_limit)
-    {
-      pthread_cond_broadcast (&pipe->pending_write_selects);
-      pipe_select_cond_broadcast (pipe);
-      /* We leave PIPE locked here, assuming the caller will soon unlock
-	 it and allow others access.  */
-    }
+     The select broadcasts must be unconditional now that
+     pipe_select_writable waits on pending_write_selects: gating them on
+     remaining space loses the wakeup when a reader drains only part of
+     the queue (pipe still at limit, space freed but not below the
+     threshold the gate tested) and the selector never re-tests.  A
+     spurious select wakeup just re-blocks, which is cheaper than a
+     lost one. */
+  pthread_cond_broadcast (&pipe->pending_writes);
+  pthread_cond_broadcast (&pipe->pending_write_selects);
+  pipe_select_cond_broadcast (pipe);
 }
 
 /* Return when either RPIPE is available for reading (if SELECT_READ is set
@@ -312,6 +373,10 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
 	  pthread_mutex_unlock (&wpipe->lock);
 	}
       pthread_mutex_unlock (lock);
+      /* The per-call condvar is detached from both pipes' lists above and
+	 no waiter can reference it any more, so destroy it before returning
+	 (the old code leaked the init on every blocking pair-select). */
+      pthread_cond_destroy (&pending_select.cond);
     }
 
   if (err == ETIMEDOUT)
@@ -380,7 +445,36 @@ pipe_send (struct pipe *pipe, int noblock, void *source,
 	    err = packet_set_ports (control_packet, ports, num_ports);
 	  if (err)
 	    {
-	      /* Trash CONTROL_PACKET somehow XXX */
+	      /* Roll back the just-queued control packet (it is the tail,
+		 and nothing else has been enqueued since): without this a
+		 failed control send leaves a stale control packet that
+		 later data-only readers dequeue one by one and that pins
+		 its ports/buffer until drained.  pq accounting is undone
+		 by packet_write's hook only for bytes actually written;
+		 removing the packet via pq_dequeue charges off whatever
+		 readable bytes remain, so dequeue the tail directly --
+		 it must still be the head-to-tail tail packet. */
+	      assert_backtrace (pipe->queue->tail == control_packet);
+	      if (pipe->queue->tail == control_packet)
+		{
+		  /* Unlink the tail without going through pq_dequeue (which
+		     removes the head): preserve dequeue's port/source
+		     cleanup by hand. */
+		  struct pq *pq = pipe->queue;
+		  if (control_packet->num_ports)
+		    packet_dealloc_ports (control_packet);
+		  if (control_packet->source)
+		    pipe_dealloc_addr (control_packet->source);
+		  pq->tail = control_packet->prev;
+		  if (pq->tail)
+		    pq->tail->next = NULL;
+		  else
+		    pq->head = NULL;
+		  control_packet->pq = NULL;
+		  control_packet->next = pq->free;
+		  pq->free = control_packet;
+		  pq->num_free++;
+		}
 	    }
 	}
 
@@ -437,19 +531,21 @@ pipe_send (struct pipe *pipe, int noblock, void *source,
                releases.  */
 	    assert_backtrace (!source);
 
-	  timestamp (&pipe->write_time);
+	  pipe_timestamp (&pipe->write_time);
 
-	  /* And wakeup anyone that might be interested in it.  */
+	  /* And wakeup anyone that might be interested in it.  Broadcast
+	     under the lock (no unlock/relock window): waiters re-acquire
+	     when the final pipe_release_* unlocks, which is imminent on
+	     the noblock path and on each blocking-loop iteration.  The old
+	     unlock/relock let state change between wake and recheck and
+	     cost two lock acquisitions per piece.  The select broadcasts
+	     stay unconditional for the pq_next/dequeue reason documented
+	     in _pipe_wake_writers: a gated wakeup can be lost when the
+	     queue transitions through readable-but-not-yet-visible states
+	     during control-packet skipping. */
 	  pthread_cond_broadcast (&pipe->pending_reads);
-	  pthread_mutex_unlock (&pipe->lock);
-
-	  pthread_mutex_lock (&pipe->lock); /* Get back the lock on PIPE.  */
-	  /* Only wakeup selects if there's still data available.  */
-	  if (pipe_is_readable (pipe, 0))
-	    {
-	      pthread_cond_broadcast (&pipe->pending_read_selects);
-	      pipe_select_cond_broadcast (pipe);
-	    }
+	  pthread_cond_broadcast (&pipe->pending_read_selects);
+	  pipe_select_cond_broadcast (pipe);
 	}
     }
   while (!noblock && !err && done < data_len);
@@ -560,7 +656,7 @@ pipe_recv (struct pipe *pipe, int noblock, unsigned *flags, void **source,
 
   if (!err && packet)
     {
-      timestamp (&pipe->read_time);
+      pipe_timestamp (&pipe->read_time);
 
       /* And wakeup anyone that might be interested in it.  */
       _pipe_wake_writers (pipe);

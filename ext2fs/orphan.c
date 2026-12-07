@@ -25,6 +25,8 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
+#include <inttypes.h>
+
 #include "ext2fs.h"
 #include "journal.h"
 #include "libdiskfs/diskfs.h"
@@ -37,6 +39,119 @@ static pthread_mutex_t orphan_lock = PTHREAD_MUTEX_INITIALIZER;
 /* The in-memory head of the orphan doubly linked list. */
 static struct node *ram_orphan_head = NULL;
 
+/* Free every inode unlinked while still open.  Called from
+   diskfs_S_startup_dosync with protid RPCs inhibited, so no new
+   references can appear and no holder can make progress.  Mirrors
+   the free branch of diskfs_drop_node (truncate, stamp dtime by
+   writing mode=0, clear the bitmap bit) but keeps the node
+   structures: holders still reference them until the halt, and the
+   filesystem goes read-only right after.  The freed inode is left
+   with st_mode == 0 in memory as well as on disk, and
+   diskfs_drop_node refuses to free a node whose mode is already 0,
+   so a later last close cannot free it a second time.  Walking the
+   in-memory orphan list (maintained with or without a journal)
+   also reaches nodes already evicted from the node cache, which a
+   cache walk misses. */
+void
+diskfs_shutdown_free_deleted (void)
+{
+  if (diskfs_readonly)
+    return;
+
+  for (;;)
+    {
+      struct node *np;
+      mode_t savemode;
+      error_t err;
+      diskfs_transaction_t *txn;
+
+      /* Hold a light reference while the list lock is dropped: a
+	 pager thread dropping its last reference could otherwise free
+	 the node (and with it the list linkage) under the walk.  A light
+	 reference needs no lock, so the orphan_lock -> node-lock order
+	 of diskfs_orphan_add is not inverted. */
+      pthread_mutex_lock (&orphan_lock);
+      np = ram_orphan_head;
+      if (np)
+	diskfs_nref_light (np);
+      pthread_mutex_unlock (&orphan_lock);
+      if (!np)
+	break;
+
+      /* One transaction per inode keeps a large orphan list from
+	 growing a single transaction past the journal's capacity.  It
+	 is opened before the node lock, as truncate/update/free all
+	 edit through the thread's transaction and a commit may wait
+	 for a draining commit; it is committed after the free. */
+      txn = diskfs_journal_start_transaction ();
+
+      pthread_mutex_lock (&np->lock);
+      if (!diskfs_node_disknode (np)->on_orphan_list
+	  || np->dn_stat.st_mode == 0)
+	{
+	  /* Removed from the list concurrently (or already freed on
+	     disk by diskfs_drop_node); nothing left to do for it. */
+	  pthread_mutex_unlock (&np->lock);
+	  diskfs_nrele_light (np);
+	  diskfs_journal_stop_transaction (txn);
+	  continue;
+	}
+
+      /* Truncate exactly like diskfs_drop_node does: with the node
+	 locked (diskfs_truncate requires it), under an extra hard
+	 reference taken first, because truncation may need new
+	 references to the node for pager I/O.  nput releases that
+	 reference and returns with the lock held again. */
+      if (np->allocsize != 0
+	  || (diskfs_create_symlink_hook
+	      && S_ISLNK (np->dn_stat.st_mode)
+	      && np->dn_stat.st_size))
+	{
+	  refcounts_unsafe_ref (&np->refcounts, NULL);
+	  err = diskfs_truncate (np, 0);
+	  if (err)
+	    ext2_warning ("shutdown truncate of inode %" PRIu64 " failed: %s",
+			  (uint64_t) np->cache_id, strerror (err));
+	  np->allocsize = 0;
+	  diskfs_nput (np);
+	  pthread_mutex_lock (&np->lock);
+	  if (!diskfs_node_disknode (np)->on_orphan_list
+	      || np->dn_stat.st_mode == 0)
+	    {
+	      pthread_mutex_unlock (&np->lock);
+	      diskfs_nrele_light (np);
+	      diskfs_journal_stop_transaction (txn);
+	      continue;
+	    }
+	}
+
+      if (np->dn_stat.st_mode & S_IPTRANS)
+	{
+	  err = diskfs_set_translator (np, 0, 0, 0);
+	  if (err)
+	    ext2_warning ("shutdown translator clear of inode %" PRIu64
+			  " failed: %s",
+			  (uint64_t) np->cache_id, strerror (err));
+	}
+
+      savemode = np->dn_stat.st_mode;
+      np->dn_stat.st_mode = 0;
+      np->dn_stat.st_rdev = 0;
+      np->dn_set_ctime = np->dn_set_atime = 1;
+      diskfs_orphan_del (np);
+      diskfs_node_update (np, 1);
+      diskfs_free_node (np, savemode);
+      pthread_mutex_unlock (&np->lock);
+      diskfs_nrele_light (np);
+
+      err = diskfs_journal_commit_transaction (txn);
+      if (err)
+	ext2_warning ("shutdown free of inode %" PRIu64
+		      " failed to commit: %s",
+		      (uint64_t) np->cache_id, strerror (err));
+    }
+}
+
 /* Add inode NP to the orphan list. NP is locked by the caller. */
 void
 diskfs_orphan_add (struct node *np)
@@ -48,9 +163,10 @@ diskfs_orphan_add (struct node *np)
   assert_backtrace (!diskfs_readonly);
   assert_backtrace (np->dn_stat.st_nlink == 0);
 
-  /* The orphan list is exclusively an ext3/journaling feature. */
-  if (!ext2_journal)
-    return;
+  /* Without a journal there is no on-disk list (recovery would
+     need fsck anyway), but the in-memory list is still maintained:
+     shutdown frees deleted-but-open inodes through it, including
+     nodes already evicted from the node cache. */
 
   if (diskfs_node_disknode (np)->on_orphan_list)
     return;
@@ -79,22 +195,25 @@ diskfs_orphan_add (struct node *np)
 
   ext2_debug ("adding inode %lu to orphan list", (unsigned long) inum);
 
-  di = dino_ref (inum);
+  if (ext2_journal)
+    {
+      di = dino_ref (inum);
 
-  /* Reserve the inode block in the journal */
-  journal_get_write_access (txn, boffs_block (bptr_offs (di)));
+      /* Reserve the inode block in the journal */
+      journal_get_write_access (txn, boffs_block (bptr_offs (di)));
 
-  pthread_spin_lock (&global_lock);
-  di->i_dtime = sblock->s_last_orphan;
-  sblock->s_last_orphan = htole32 (inum);
-  sblock_dirty = 1;
-  pthread_spin_unlock (&global_lock);
+      pthread_spin_lock (&global_lock);
+      di->i_dtime = sblock->s_last_orphan;
+      sblock->s_last_orphan = htole32 (inum);
+      sblock_dirty = 1;
+      pthread_spin_unlock (&global_lock);
 
-  di->i_links_count = 0;
+      di->i_links_count = 0;
 
-  /* Let the journal know we are done editing. */
-  journal_mark_dirty (txn, boffs_block (bptr_offs (di)));
-  dino_deref (di);
+      /* Let the journal know we are done editing. */
+      journal_mark_dirty (txn, boffs_block (bptr_offs (di)));
+      dino_deref (di);
+    }
 
   /* Maintain the in-memory doubly linked list for O(1) removals. */
   diskfs_node_disknode (np)->orphan_prev = NULL;
@@ -106,7 +225,8 @@ diskfs_orphan_add (struct node *np)
   pthread_mutex_unlock (&orphan_lock);
 
   /* hyper.c handles the superblock's get_write_access -> memcpy -> mark_dirty! */
-  diskfs_set_hypermetadata (0, 0);
+  if (ext2_journal)
+    diskfs_set_hypermetadata (0, 0);
 }
 
 /* Remove inode NP from the orphan list.  NP is locked by the caller. */
@@ -116,9 +236,6 @@ diskfs_orphan_del (struct node *np)
   ino_t inum = np->cache_id;
   diskfs_transaction_t *txn;
   int update_super = 0;
-
-  if (!ext2_journal)
-    return;
 
   if (!diskfs_node_disknode (np)->on_orphan_list)
     return;
@@ -135,42 +252,55 @@ diskfs_orphan_del (struct node *np)
 
   ext2_debug ("removing inode %lu from orphan list", (unsigned long) inum);
 
-  struct ext2_inode *my_di = dino_ref (inum);
-  __u32 my_next = le32toh (my_di->i_dtime);
-  block_t blocknr = boffs_block (bptr_offs (my_di));
+  /* Without a journal i_dtime is not a next pointer: only the
+     in-memory list is maintained (see diskfs_orphan_add). */
+  __u32 my_next = 0;
+  if (ext2_journal)
+    {
+      struct ext2_inode *my_di = dino_ref (inum);
+      block_t blocknr = boffs_block (bptr_offs (my_di));
 
-  /* This inode is leaving the list.  i_dtime becomes a normal deletion
-     stamp in the caller's following write_node (mode is already 0).
-     We let the journal know we are about to modify the associated block. */
-  journal_get_write_access (txn, blocknr);
-  my_di->i_dtime = 0;
-  /* Done editing. */
-  journal_mark_dirty (txn, blocknr);
+      my_next = le32toh (my_di->i_dtime);
 
-  dino_deref (my_di);
+      /* This inode is leaving the list.  i_dtime becomes a normal deletion
+         stamp in the caller's following write_node (mode is already 0).
+         We let the journal know we are about to modify the associated block. */
+      journal_get_write_access (txn, blocknr);
+      my_di->i_dtime = 0;
+      /* Done editing. */
+      journal_mark_dirty (txn, blocknr);
+
+      dino_deref (my_di);
+    }
 
   struct node *prev = diskfs_node_disknode (np)->orphan_prev;
   struct node *next = diskfs_node_disknode (np)->orphan_next;
 
   if (prev == NULL)
     {
-      pthread_spin_lock (&global_lock);
-      sblock->s_last_orphan = htole32 (my_next);
-      sblock_dirty = 1;
-      pthread_spin_unlock (&global_lock);
+      if (ext2_journal)
+	{
+	  pthread_spin_lock (&global_lock);
+	  sblock->s_last_orphan = htole32 (my_next);
+	  sblock_dirty = 1;
+	  pthread_spin_unlock (&global_lock);
 
-      update_super = 1;
+	  update_super = 1;
+	}
       ram_orphan_head = next;
     }
   else
     {
-      struct ext2_inode *prev_di = dino_ref (prev->cache_id);
+      if (ext2_journal)
+	{
+	  struct ext2_inode *prev_di = dino_ref (prev->cache_id);
 
-      /* prev stays on the list; only its i_dtime changes. */
-      journal_get_write_access (txn, boffs_block (bptr_offs (prev_di)));
-      prev_di->i_dtime = htole32 (my_next);
-      journal_mark_dirty (txn, boffs_block (bptr_offs (prev_di)));
-      dino_deref (prev_di);
+	  /* prev stays on the list; only its i_dtime changes. */
+	  journal_get_write_access (txn, boffs_block (bptr_offs (prev_di)));
+	  prev_di->i_dtime = htole32 (my_next);
+	  journal_mark_dirty (txn, boffs_block (bptr_offs (prev_di)));
+	  dino_deref (prev_di);
+	}
 
       diskfs_node_disknode (prev)->orphan_next = next;
     }

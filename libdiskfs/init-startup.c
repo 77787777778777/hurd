@@ -186,6 +186,12 @@ diskfs_S_startup_dosync (mach_port_t handle)
       err = ports_inhibit_class_rpcs (diskfs_protid_class);
       if (! err)
 	{
+	  /* No new RPCs can open, create or unlink files now, and the
+	     inhibited ones have finished: free what was unlinked while
+	     still open, so the final sync below writes freed inodes
+	     (dtime set, bitmap bit clear) instead of live ones with
+	     nlink==0 that e2fsck flags. */
+	  diskfs_shutdown_free_deleted ();
 	  diskfs_sync_everything (1);
 	  diskfs_set_hypermetadata (1, 1);
 	  diskfs_journal_shutdown ();

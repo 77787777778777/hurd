@@ -613,6 +613,17 @@ void diskfs_orphan_add (struct node *np);
    to be permanently freed in diskfs_drop_node.  NP must be locked. */
 void diskfs_orphan_del (struct node *np);
 
+/* Free every inode whose link count has dropped to zero but
+   which is still held open, truncating and freeing it on disk.
+   Called by diskfs_S_startup_dosync with protid RPCs inhibited,
+   before the final sync: a deleted-but-open inode left as is reaches
+   the disk with nlink==0, dtime==0 and its bitmap bit still set,
+   which e2fsck reports as a zero-dtime deleted inode.  The default
+   implementation does nothing; filesystems that can free inodes
+   themselves (ext2fs) override it.  Must not drop the node
+   structures: holders keep their references until the halt. */
+void diskfs_shutdown_free_deleted (void);
+
 /* The user must define this function.  Sync the info in NP->dn_stat
    and any associated format-specific information to disk.  If WAIT is true,
    then return only after the physicial media has been completely updated. */

@@ -46,7 +46,11 @@ diskfs_drop_node (struct node *np)
      diskfs_nrele_light, and a pager thread never waits in start.  */
   diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
 
-  if (np->dn_stat.st_nlink == 0 && !diskfs_readonly)
+  /* st_mode == 0 means the inode was already freed on disk (by the
+     shutdown walk in ext2fs, which frees deleted-but-open inodes
+     without dropping the node): never free it twice. */
+  if (np->dn_stat.st_nlink == 0 && !diskfs_readonly
+      && np->dn_stat.st_mode != 0)
     {
       diskfs_check_readonly ();
 

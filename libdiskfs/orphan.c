@@ -38,3 +38,9 @@ void __attribute__((weak)) diskfs_orphan_del (struct node *np)
 {
   /* Do nothing */
 }
+
+/* Free deleted-but-open inodes at shutdown.  Default: nothing. */
+void __attribute__((weak)) diskfs_shutdown_free_deleted (void)
+{
+  /* Do nothing */
+}

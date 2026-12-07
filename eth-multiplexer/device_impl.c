@@ -116,9 +116,26 @@ ds_device_write (struct vether_device *vdev, mach_port_t reply_port,
    * the interface which the multiplexer connects to. */
   broadcast_pack (data, datalen, vdev);
   *bytes_written = datalen;
-  if(ether_port != MACH_PORT_NULL)
-    ret = device_write (ether_port, mode , recnum ,
-			data, datalen, bytes_written);
+  /* Do not forward locally-addressed frames upstream.  A frame
+     whose destination MAC belongs to a virtual interface is
+     already delivered by broadcast_pack above; leaking a copy
+     upstream makes the far side answer with ICMP unreachable /
+     RST errors for an address it does not own, and the replies
+     are broadcast back to every virtual interface, aborting
+     healthy TCP flows between them.  Only exact unicast matches
+     are suppressed: broadcast and multicast destinations (group
+     bit set) and frames too short to hold a destination keep
+     the original forwarding.  */
+  {
+    const unsigned char *dst = (const unsigned char *) data;
+    int dst_is_local = 0;
+
+    if (datalen >= ETH_ALEN && (dst[0] & 1) == 0)
+      dst_is_local = lookup_dev_by_addr (dst);
+    if (! dst_is_local && ether_port != MACH_PORT_NULL)
+      ret = device_write (ether_port, mode , recnum ,
+			  data, datalen, bytes_written);
+  }
   /* The data in device_write() is transmifered out of line,
    * so the server-side function has to deallocate it. */
   vm_deallocate (mach_task_self (), (vm_address_t) data, datalen);

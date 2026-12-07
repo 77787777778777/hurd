@@ -636,6 +636,43 @@ disk_pager_write_page (vm_offset_t page, void *buf)
   if (offset + vm_page_size > dev_end)
     length = dev_end - offset;
 
+  /* The kernel copies a page it only cleans (a sync) before it asks
+     us to write it, and clears the original's dirty bit then.  An edit
+     made between the copy and this callback therefore never reaches
+     the copy, yet writing the copy home overwrites the edit: a deleted
+     inode's dtime staged just before a sync is lost this way, while
+     its bitmap bit is still cleared, so e2fsck reports a zero-dtime
+     deleted inode.  The disk cache page is the live one, so when the
+     kernel keeps its copy resident write that instead: it is at least
+     as new as the delivered copy.  An evicting writeback delivers the
+     page itself, and stays as it is.  With a journal, do not
+     substitute: journal_store_write's hazard check decides per block
+     whether the delivered copy may replace the transaction shadow,
+     and feeding it live bytes would sweep an edit into a transaction
+     that never reserved it.  (block_size == vm_page_size is enforced
+     by disk_cache_init, so one slot is exactly this page.) */
+  if (pager_write_keeps_page () && !ext2_journal)
+    {
+      /* Pin via disk_cache_block_ref_mapped: it returns NULL while
+   the slot is being re-associated (DC_UNTOUCHED), so the
+   ref/deref pairing below can never trip _disk_cache_block_deref's
+   !DC_UNTOUCHED assert, and the returned pointer is by
+   construction still this block's slot.  Without a pin the slot
+   could be re-associated to another block across the copy. */
+      char *live = disk_cache_block_ref_mapped (boffs_block (offset));
+
+      if (live && live == (char *) disk_cache + (index << log2_block_size))
+	{
+	  size_t live_len = length < vm_page_size ? length : vm_page_size;
+
+	  if (memcmp (buf, live, live_len) != 0)
+	    memcpy (buf, live, live_len);
+	}
+
+      if (live)
+	_disk_cache_block_deref (live);
+    }
+
   ext2_debug ("writing disk page %lld[%zu]", offset, length);
 
   STAT_INC (disk_pageouts);
@@ -1663,16 +1700,26 @@ diskfs_shutdown_pager (void)
      pager, just make sure it's synced. */
 }
 
-/* Sync all the pagers. */
-void
+/* Sync all the pagers.  Returns the first writeback or device
+   flush error seen, or 0 if everything reached the backing store:
+   callers that promise durability (syncfs, shutdown) must not
+   report success over a page that never landed. */
+error_t
 diskfs_sync_everything (int wait)
 {
+  error_t first_err = 0;
+
   error_t sync_one (void *v_p)
     {
       struct pager *p = v_p;
       /* As in diskfs_file_update, a directory's blocks are journaled.  */
       if (!ext2_journal || !S_ISDIR (pager_get_upi (p)->node->dn_stat.st_mode))
-	pager_sync (p, wait);
+	{
+	  error_t err = pager_sync (p, wait);
+
+	  if (err && !first_err)
+	    first_err = err;
+	}
       return 0;
     }
 
@@ -1690,14 +1737,25 @@ diskfs_sync_everything (int wait)
   ports_bucket_iterate (file_pager_bucket, sync_one);
 
   /* Do things on the the disk pager.  */
-  pokel_sync_or_release (&global_pokel, wait);
+  {
+    error_t err = pokel_sync_or_release (&global_pokel, wait);
+
+    if (err && !first_err)
+      first_err = err;
+  }
   /* With a journal too: the commit's flush came before the file data.  */
   if (wait)
     {
       error_t err = store_sync (store);
       if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
-        ext2_warning ("device flush failed: %s", strerror (err));
+        {
+          ext2_warning ("device flush failed: %s", strerror (err));
+          if (!first_err)
+            first_err = err;
+        }
     }
+
+  return first_err;
 }
 
 static void

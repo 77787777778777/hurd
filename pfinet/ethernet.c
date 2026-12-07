@@ -35,7 +35,29 @@
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
+#include <time.h>
 
+/* Async TX queue bound, tied to the stack send-buffer accounting by
+   spec: queued bytes must not exceed what the stack already charges
+   sockets via SK_WMEM_MAX (linux-src/include/linux/skbuff.h), so the
+   queue can never hold more than the sndbuf accounting permits. The
+   charge itself (skb_set_owner_w / sock_wfree) stays with the stack;
+   this bound is a second, hard cap for ownerless frames (ARP, ICMP),
+   which carry no wmem charge. */
+#define ETHER_TX_QUEUE_MAX_BYTES SK_WMEM_MAX
+
+/* device_write latency histogram buckets in microseconds, per the
+   pfinet performance plan Stage 0 instrumentation item: <10, <50,
+   <200, else. Index 3 is the >=200us (else) bucket. */
+#define ETHER_TX_HIST_BUCKETS 4
+
+/* Histogram sampling stride: each gettimeofday is a Mach RPC on this
+   libc, so clocking every frame taxes the TX thread's critical path
+   (gdb samples during SSH TX caught it in host_get_time64). One
+   sample per ETHER_TX_HIST_STRIDE frames keeps the bucket ratios
+   meaningful at ~1/64 of the clock cost; histogram counts are
+   samples, not frames. */
+#define ETHER_TX_HIST_STRIDE 64
 
 struct port_class *etherreadclass;
 
@@ -46,6 +68,42 @@ struct ether_device
   struct port_info *readpt;
   mach_port_t readptname;
   struct device dev;
+
+  /* Async TX queue (Stage 1). ethernet_xmit runs under global_lock in
+     the old stack and must never block on the synchronous device_write
+     RPC, so it only enqueues here; the TX thread performs the RPC and
+     frees the skb. Invariants:
+       - FIFO single consumer preserves frame order.
+       - Queued skbs are owned by the queue/TX thread; hard_start_xmit
+         returning 0 means "taken" (dev_queue_xmit frees only on
+         nonzero, and the qdisc stub installed by dev_init_scheduler
+         has no enqueue hook, so this path is the only caller).
+       - Lock ordering: queue lock is a leaf. The TX thread takes no
+         global_lock; enqueue takes queue lock under global_lock but
+         never the reverse, so no queue->global ordering exists. */
+  pthread_mutex_t tx_lock;
+  pthread_cond_t tx_cond;
+  struct sk_buff *tx_head;
+  struct sk_buff *tx_tail;
+  unsigned long tx_queued_bytes;
+  int tx_closing;
+  pthread_t tx_thread;
+  int tx_thread_started;
+
+  /* Stage 0 counters. RX counters are written only by the single
+     demuxer thread; TX counters only by the single TX thread (plus
+     enqueue-side increments under tx_lock). Unsigned long, read
+     racily by the stats printer: a torn value only skews a bench
+     printout, never control flow. */
+  unsigned long cnt_rx_frames;
+  unsigned long cnt_rx_bytes;
+  unsigned long cnt_rx_alloc_fail;
+  unsigned long cnt_tx_enqueued;
+  unsigned long cnt_tx_bytes;
+  unsigned long cnt_tx_queue_drop;
+  unsigned long cnt_tx_reopen;
+  unsigned long tx_hist[ETHER_TX_HIST_BUCKETS];
+  unsigned long tx_hist_stride_count;
 };
 
 /* Linked list of all ethernet devices.  */
@@ -110,6 +168,82 @@ ethernet_thread (void *arg)
   return NULL;
 }
 
+/* Microseconds from two gettimeofday samples. Wall-clock steps (NTP)
+   can skew a single sample; the histogram only needs an order of
+   magnitude split for the RPC-vs-CPU verdict, so no monotonic clock
+   is required here. */
+static unsigned long
+ether_elapsed_us (struct timeval *start, struct timeval *end)
+{
+  long sec = (long) end->tv_sec - (long) start->tv_sec;
+  long usec = (long) end->tv_usec - (long) start->tv_usec;
+  long total = sec * 1000000L + usec;
+  return total < 0 ? 0 : (unsigned long) total;
+}
+
+static void
+ether_tx_hist_add (struct ether_device *edev, unsigned long us)
+{
+  int bucket = us < 10 ? 0 : us < 50 ? 1 : us < 200 ? 2 : 3;
+  edev->tx_hist[bucket]++;
+}
+
+/* Print Stage 0 counters. Called on close (the only lifecycle hook
+   the glue has); printk here is printf (glue kernel.h), so this
+   goes to pfinet's log. Deliberately not called from
+   ethernet_get_stats: that runs in stack context under global_lock
+   when /proc/net/dev is formatted, and a printf there would nest
+   the stdio lock inside global_lock for no benefit. */
+static void
+ethernet_print_stats (struct ether_device *edev)
+{
+  char buf[512];
+  int len, fd;
+
+  printk ("pfinet eth stats dev=%s rx=%lu rx_bytes=%lu rx_alloc_fail=%lu "
+	  "rx_backlog_drop=%u "
+	  "tx_enq=%lu tx_bytes=%lu tx_qdrop=%lu tx_reopen=%lu tx_dropped=%lu "
+	  "wakeup=%lu hist=[%lu %lu %lu %lu]\n",
+	  edev->dev.name ? edev->dev.name : "?",
+	  edev->cnt_rx_frames, edev->cnt_rx_bytes, edev->cnt_rx_alloc_fail,
+	  (unsigned) atomic_read (&netdev_rx_dropped),
+	  edev->cnt_tx_enqueued, edev->cnt_tx_bytes,
+	  edev->cnt_tx_queue_drop,
+	  edev->cnt_tx_reopen, retbuf.tx_dropped,
+	  net_bh_wakeups,
+	  edev->tx_hist[0], edev->tx_hist[1], edev->tx_hist[2],
+	  edev->tx_hist[3]);
+
+  /* Same counters to a guest-readable file. printk above is printf
+     and pfinet's stdio does not reach the serial log in image boots
+     (verified: heartbeat on stdout and stderr both invisible), and
+     /proc/net/dev does not exist on this guest, so the file is the
+     only live readout channel for bench runs. Rewritten (not
+     appended) each dump; readers get the latest snapshot. */
+  len = snprintf (buf, sizeof buf,
+		  "dev=%s rx=%lu rx_bytes=%lu rx_alloc_fail=%lu "
+		  "rx_backlog_drop=%u "
+		  "tx_enq=%lu tx_bytes=%lu tx_qdrop=%lu tx_reopen=%lu "
+		  "tx_dropped=%lu wakeup=%lu hist=[%lu %lu %lu %lu]\n",
+		  edev->dev.name ? edev->dev.name : "?",
+		  edev->cnt_rx_frames, edev->cnt_rx_bytes, edev->cnt_rx_alloc_fail,
+		  (unsigned) atomic_read (&netdev_rx_dropped),
+		  edev->cnt_tx_enqueued, edev->cnt_tx_bytes,
+		  edev->cnt_tx_queue_drop,
+		  edev->cnt_tx_reopen, retbuf.tx_dropped,
+		  net_bh_wakeups,
+		  edev->tx_hist[0], edev->tx_hist[1], edev->tx_hist[2],
+		  edev->tx_hist[3]);
+  if (len <= 0)
+    return;
+  fd = open ("/tmp/pfinet-stats", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0)
+    return;
+  if (write (fd, buf, len) < 0)
+    ;
+  close (fd);
+}
+
 int
 ethernet_demuxer (mach_msg_header_t *inp,
 		  mach_msg_header_t *outp)
@@ -143,7 +277,10 @@ ethernet_demuxer (mach_msg_header_t *inp,
 
   for (edev = ether_dev; edev; edev = edev->next)
     if (local_port == edev->readptname)
-      dev = &edev->dev;
+      {
+	dev = &edev->dev;
+	break;
+      }
 
   if (! dev)
     {
@@ -155,8 +292,22 @@ ethernet_demuxer (mach_msg_header_t *inp,
   datalen = ETH_HLEN
     + msg->packet_type.msgt_number - sizeof (struct packet_header);
 
+  /* edev is the matched device here (loop breaks on match); without
+     the break it runs to NULL and these counters fault. */
+  edev->cnt_rx_frames++;
+  edev->cnt_rx_bytes += datalen;
+
   pthread_mutex_lock (&net_bh_lock);
   skb = alloc_skb (NET_IP_ALIGN + datalen, GFP_ATOMIC);
+  if (!skb)
+    {
+      /* alloc_skb failure was previously a NULL deref below; count
+	 and drop instead, matching netif_rx's drop accounting. The
+	 Mach message is consumed either way (caller returns 1). */
+      edev->cnt_rx_alloc_fail++;
+      pthread_mutex_unlock (&net_bh_lock);
+      return 1;
+    }
   skb_reserve(skb, NET_IP_ALIGN);
   skb_put (skb, datalen);
   skb->dev = dev;
@@ -198,6 +349,11 @@ ethernet_initialize (void)
       perror ("pthread_create");
     }
 }
+
+/* Forward: TX thread loop and starter are defined with
+   ethernet_xmit below; ethernet_open (next) starts the thread. */
+static void *ethernet_tx_thread (void *arg);
+static void ethernet_tx_start (struct ether_device *edev);
 
 int
 ethernet_open (struct device *dev)
@@ -259,14 +415,56 @@ ethernet_open (struct device *dev)
 	error (2, err, "device_set_filter on %s", dev->name);
     }
 
+  /* Every open leaves exactly one TX consumer running. On the
+     TX thread's own reopen this is a no-op (already started). */
+  ethernet_tx_start (edev);
+
   return 0;
 }
 
-int
-ethernet_close (struct device *dev)
+/* Detach every queued skb and return the list head. Caller must
+   hold tx_lock. Freeing is NOT done here: dev_kfree_skb's destructor
+   (sock_wfree -> write_space -> wake_up of a thread blocked in
+   interruptible_sleep_on_timeout on global_lock) is only correct
+   under global_lock -- see the TX loop free site. Callers free the
+   returned list after dropping tx_lock, under global_lock. */
+static struct sk_buff *
+ethernet_tx_take_all_locked (struct ether_device *edev)
 {
-  struct ether_device *edev = (struct ether_device *) dev->priv;
+  struct sk_buff *skb = edev->tx_head;
+  edev->tx_head = edev->tx_tail = NULL;
+  edev->tx_queued_bytes = 0;
+  return skb;
+}
 
+/* Free a detached skb chain under global_lock. */
+static void
+ethernet_tx_free_list (struct sk_buff *skb)
+{
+  pthread_mutex_lock (&global_lock);
+  while (skb)
+    {
+      struct sk_buff *next = skb->next;
+      skb->next = skb->prev = NULL;
+      skb->list = NULL;
+      dev_kfree_skb (skb);
+      skb = next;
+    }
+  pthread_mutex_unlock (&global_lock);
+}
+
+/* Destroy only the Mach ports (read port + device port). Extracted
+   from ethernet_close so the TX thread's reopen path can cycle the
+   device port without stopping itself: the TX thread is the sole
+   consumer of the queue and the sole user of ether_port for writes,
+   so reopening in place keeps exactly one consumer throughout.
+   Stopping the thread from within itself (the earlier design) left
+   either zero consumers (old thread exited, none restarted) or two
+   (old thread still draining while a replacement started), both of
+   which break FIFO order and strand queued frames. */
+static void
+ethernet_ports_close (struct ether_device *edev)
+{
   mach_port_deallocate (mach_task_self (), edev->readptname);
   edev->readptname = MACH_PORT_NULL;
   ports_destroy_right (edev->readpt);
@@ -274,23 +472,86 @@ ethernet_close (struct device *dev)
   device_close (edev->ether_port);
   mach_port_deallocate (mach_task_self (), edev->ether_port);
   edev->ether_port = MACH_PORT_NULL;
+}
+
+/* Stop and join the TX thread, freeing any skbs still queued.
+   External callers only (ethernet_close on shutdown, never the TX
+   thread itself, which reopens in place via ethernet_ports_close).
+   Lock discipline: tx_lock is held only for flag/queue manipulation,
+   never across join; the thread flushes the queue itself on exit. */
+static void
+ethernet_tx_stop (struct ether_device *edev)
+{
+  pthread_t tid;
+
+  pthread_mutex_lock (&edev->tx_lock);
+  if (!edev->tx_thread_started)
+    {
+      pthread_mutex_unlock (&edev->tx_lock);
+      return;
+    }
+  edev->tx_closing = 1;
+  tid = edev->tx_thread;
+  pthread_cond_broadcast (&edev->tx_cond);
+  pthread_mutex_unlock (&edev->tx_lock);
+
+  pthread_join (tid, NULL);
+
+  /* Leave tx_closing set: enqueue must keep dropping until a new
+     consumer starts (ethernet_tx_start clears it), otherwise frames
+     queue here with nobody to drain them after close. */
+  pthread_mutex_lock (&edev->tx_lock);
+  edev->tx_thread_started = 0;
+  pthread_mutex_unlock (&edev->tx_lock);
+}
+
+int
+ethernet_close (struct device *dev)
+{
+  struct ether_device *edev = (struct ether_device *) dev->priv;
+
+  /* TX thread first: it must not touch ether_port after the port
+     below is destroyed. Joined here, never detached. */
+  ethernet_tx_stop (edev);
+
+  ethernet_print_stats (edev);
+
+  ethernet_ports_close (edev);
 
   return 0;
 }
 
-/* Transmit an ethernet frame */
-int
-ethernet_xmit (struct sk_buff *skb, struct device *dev)
+/* Perform one device_write for SKB on EDEV, with the reopen-on-death
+   retry preserved verbatim from the old synchronous path. Runs only
+   on the TX thread, which holds no global_lock and calls no stack
+   entry points, so the 1s sleep here no longer stalls every socket.
+   SKB is freed by the caller (TX loop). */
+static void
+ethernet_tx_write_one (struct ether_device *edev, struct sk_buff *skb)
 {
   error_t err;
-  struct ether_device *edev = (struct ether_device *) dev->priv;
   int count;
   unsigned tried = 0;
 
   do
     {
+      struct timeval t0, t1;
+      int sample_hist = 0;
       tried++;
+      /* Sampled histogram: see ETHER_TX_HIST_STRIDE. The stride
+	 counter is TX-thread-local like the other TX counters. */
+      if (++edev->tx_hist_stride_count >= ETHER_TX_HIST_STRIDE)
+	{
+	  edev->tx_hist_stride_count = 0;
+	  sample_hist = 1;
+	  gettimeofday (&t0, NULL);
+	}
       err = device_write (edev->ether_port, D_NOWAIT, 0, (io_buf_ptr_t) skb->data, skb->len, &count);
+      if (sample_hist)
+	{
+	  gettimeofday (&t1, NULL);
+	  ether_tx_hist_add (edev, ether_elapsed_us (&t0, &t1));
+	}
       if (err == EMACH_SEND_INVALID_DEST || err == EMIG_SERVER_DIED)
 	{
 	  /* Device probably just died, wait a bit (to let driver restart) and try to reopen it.  */
@@ -300,8 +561,13 @@ ethernet_xmit (struct sk_buff *skb, struct device *dev)
 	    break;
 
 	  sleep (1);
-	  ethernet_close (dev);
-	  ethernet_open (dev);
+	  edev->cnt_tx_reopen++;
+	  /* Reopen in place: this thread stays the sole queue consumer,
+	     so FIFO order and ether_port ownership survive the cycle.
+	     ethernet_open must not restart the TX thread here (it sees
+	     tx_thread_started already set and does nothing). */
+	  ethernet_ports_close (edev);
+	  ethernet_open (&edev->dev);
 	}
       else if (err)
 	{
@@ -316,8 +582,190 @@ ethernet_xmit (struct sk_buff *skb, struct device *dev)
 	assert_backtrace (count == skb->len);
     }
   while (err);
+}
 
-  dev_kfree_skb (skb);
+/* Written frames pending free. Freeing runs under global_lock (see
+   the free site below), so batching N frames into one lock hold
+   amortizes acquisition cost; the batch bound also caps how long a
+   writer blocked on sndbuf waits for its write_space wakeup. */
+#define ETHER_TX_FREE_BATCH 32
+
+/* TX thread loop: dequeue FIFO, write, free. Single consumer keeps
+   wire order identical to the old synchronous path. On closing,
+   frees whatever remains queued (frames in flight are lost; TCP
+   retransmit is the recovery, as with queue-full drops) and exits
+   so an external ethernet_close can join it. */
+static void *
+ethernet_tx_thread (void *arg)
+{
+  struct ether_device *edev = arg;
+  /* Local dequeue counter for the periodic stats dump. Keyed here
+     (single-threaded) rather than on cnt_tx_enqueued (written by RPC
+     threads): the enqueue counter advances in bursts between two
+     TX-loop checks and can jump over the dump multiples entirely. */
+  unsigned long tx_done = 0;
+  /* Chain (via skb->next) of written skbs awaiting the batched
+     free; TX-thread-local like tx_done. */
+  struct sk_buff *pending_head = NULL, *pending_tail = NULL;
+  unsigned pending_count = 0;
+
+  pthread_setname_np (pthread_self (), "ethernet-tx");
+
+  pthread_mutex_lock (&edev->tx_lock);
+  for (;;)
+    {
+      struct sk_buff *skb;
+
+      while (!edev->tx_head && !edev->tx_closing)
+	pthread_cond_wait (&edev->tx_cond, &edev->tx_lock);
+
+      if (edev->tx_closing)
+	{
+	  struct sk_buff *dead = ethernet_tx_take_all_locked (edev);
+	  pthread_mutex_unlock (&edev->tx_lock);
+	  ethernet_tx_free_list (dead);
+	  ethernet_tx_free_list (pending_head);
+	  return NULL;
+	}
+
+      skb = edev->tx_head;
+      edev->tx_head = skb->next;
+      if (!edev->tx_head)
+	edev->tx_tail = NULL;
+      edev->tx_queued_bytes -= skb->len;
+      skb->next = skb->prev = NULL;
+      skb->list = NULL;
+      pthread_mutex_unlock (&edev->tx_lock);
+
+      ethernet_tx_write_one (edev, skb);
+      /* Defer the free into the pending batch (see
+	 ETHER_TX_FREE_BATCH). The free must run under global_lock,
+	 even though the write above runs without it: the destructor
+	 chain (sock_wfree -> tcp_write_space ->
+	 wake_up_interruptible) wakes threads blocked in
+	 interruptible_sleep_on_timeout(pthread_hurd_cond_timedwait_np
+	 on global_lock), which save/restore the GLOBAL
+	 current_contents around the wait. Waking them without
+	 global_lock held races other threads' become_task writes to
+	 current_contents and livelocks (verified by discriminator
+	 variants: leak and no-destructor frees are stable, unlocked
+	 destructor free wedges within the first TCP frames). The
+	 batch flush below takes global_lock once for the whole chain
+	 via ethernet_tx_free_list; no other lock is held there
+	 (tx_lock was dropped above), so global_lock is a leaf. */
+      if (pending_tail)
+	pending_tail->next = skb;
+      else
+	pending_head = skb;
+      pending_tail = skb;
+      pending_count++;
+      if (pending_count >= ETHER_TX_FREE_BATCH)
+	{
+	  ethernet_tx_free_list (pending_head);
+	  pending_head = pending_tail = NULL;
+	  pending_count = 0;
+	}
+
+      /* Periodic stats dump for bench readout (see print_stats).
+	 Keyed on the local dequeue counter so it fires exactly every
+	 8192 frames under load without a timer thread; open/write/
+	 close is noise next to the per-frame RPC. */
+      if ((++tx_done & 8191) == 0)
+	ethernet_print_stats (edev);
+
+      pthread_mutex_lock (&edev->tx_lock);
+      /* Queue drained: flush any partial batch now so blocked
+	 writers get their write_space wakeup promptly instead of
+	 waiting for the next batch to fill. tx_lock is dropped
+	 before the flush (global_lock stays a leaf). */
+      if (!edev->tx_head && pending_head)
+	{
+	  struct sk_buff *batch = pending_head;
+
+	  pending_head = pending_tail = NULL;
+	  pending_count = 0;
+	  pthread_mutex_unlock (&edev->tx_lock);
+	  ethernet_tx_free_list (batch);
+	  pthread_mutex_lock (&edev->tx_lock);
+	}
+    }
+  return NULL;
+}
+
+/* Start the TX thread if not running. Called from ethernet_open so
+   every open (initial setup and TX-thread reopen alike) leaves
+   exactly one consumer; the reopen path finds it already started
+   and skips. The queue lock/cond are explicitly initialized in
+   setup_ethernet_device: PTHREAD_MUTEX_INITIALIZER is not all-zero
+   on this libc (__type is __PTHREAD_MUTEX_TIMED), so the calloc
+   there does not by itself create a valid mutex. */
+static void
+ethernet_tx_start (struct ether_device *edev)
+{
+  pthread_mutex_lock (&edev->tx_lock);
+  if (!edev->tx_thread_started)
+    {
+      error_t err;
+      /* Clear a stale closing flag from a previous ethernet_close so
+	 the new consumer (below) and enqueue agree the queue is live. */
+      edev->tx_closing = 0;
+      err = pthread_create (&edev->tx_thread, NULL,
+				    ethernet_tx_thread, edev);
+      if (!err)
+	edev->tx_thread_started = 1;
+      else
+	{
+	  errno = err;
+	  perror ("pthread_create ethernet-tx");
+	}
+    }
+  pthread_mutex_unlock (&edev->tx_lock);
+}
+
+/* Enqueue-only hard_start_xmit. Runs under global_lock (called from
+   dev_queue_xmit in stack context); must never block on the device
+   RPC or sleep. Ownership of SKB transfers to the TX thread on
+   success (return 0 == taken, which dev_queue_xmit requires). On a
+   full queue or during closing, frees the skb itself and counts the
+   drop exactly where the old synchronous path did. */
+int
+ethernet_xmit (struct sk_buff *skb, struct device *dev)
+{
+  struct ether_device *edev = (struct ether_device *) dev->priv;
+  int queued = 0;
+
+  pthread_mutex_lock (&edev->tx_lock);
+  if (!edev->tx_closing
+      && edev->tx_queued_bytes + skb->len <= ETHER_TX_QUEUE_MAX_BYTES)
+    {
+      skb->next = skb->prev = NULL;
+      skb->list = NULL;
+      if (edev->tx_tail)
+	{
+	  edev->tx_tail->next = skb;
+	  skb->prev = edev->tx_tail;
+	}
+      else
+	edev->tx_head = skb;
+      edev->tx_tail = skb;
+      edev->tx_queued_bytes += skb->len;
+      edev->cnt_tx_enqueued++;
+      edev->cnt_tx_bytes += skb->len;
+      queued = 1;
+      pthread_cond_signal (&edev->tx_cond);
+    }
+  pthread_mutex_unlock (&edev->tx_lock);
+
+  if (!queued)
+    {
+      /* Queue full or device closing. Same accounting as the old
+	 write-failure drop; the protocol above retransmits. Freeing
+	 here (under global_lock, stack context) runs the destructor
+	 as it always did. */
+      edev->cnt_tx_queue_drop++;
+      retbuf.tx_dropped++;
+      dev_kfree_skb (skb);
+    }
   return 0;
 }
 
@@ -352,6 +800,11 @@ setup_ethernet_device (char *name, struct device **device)
     error (2, errno, "%s", name);
   edev->next = ether_dev;
   ether_dev = edev;
+
+  /* Explicit init, not calloc-zero: PTHREAD_MUTEX_INITIALIZER sets
+     __type to __PTHREAD_MUTEX_TIMED, which zeroed memory lacks. */
+  pthread_mutex_init (&edev->tx_lock, NULL);
+  pthread_cond_init (&edev->tx_cond, NULL);
 
   *device = dev = &edev->dev;
 

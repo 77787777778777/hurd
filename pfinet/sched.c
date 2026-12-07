@@ -28,6 +28,9 @@ pthread_mutex_t global_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t net_bh_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t net_bh_wakeup = PTHREAD_COND_INITIALIZER;
 int net_bh_raised = 0;
+/* Defined here so interrupt.h's inline mark_bh can count broadcasts
+   without a second definition site; see interrupt.h. */
+unsigned long net_bh_wakeups = 0;
 
 struct task_struct current_contents; /* zeros are right default values */
 

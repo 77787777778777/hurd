@@ -102,6 +102,28 @@ diskfs_null_dirstat (struct dirstat *ds)
   ds->type = LOOKUP;
 }
 
+/* Report whether ENTRY fits inside the directory block
+   [BLOCK, BLOCK + DIRBLKSIZ): rec_len is nonzero and aligned, the
+   name fits both the entry and EXT2_NAME_LEN without a NUL, and
+   the entry does not run past the block end (last, so the name
+   scan is already bounded).  One predicate for the scan, the
+   direnter slots and the COMPRESS tail, so their notion of a
+   torn entry cannot drift apart.  The caller checks the slot's
+   own requirements (inode value, space for the new name).  */
+static int
+dir_entry_valid (vm_address_t entry, vm_address_t block)
+{
+  struct ext2_dir_entry_2 *e = (struct ext2_dir_entry_2 *) entry;
+  size_t reclen = le16toh (e->rec_len);
+
+  return reclen
+    && reclen % EXT2_DIR_PAD == 0
+    && e->name_len <= EXT2_NAME_LEN
+    && entry + reclen <= block + DIRBLKSIZ
+    && EXT2_DIR_REC_LEN (e->name_len) <= reclen
+    && !memchr (e->name, '\0', e->name_len);
+}
+
 static error_t
 dirscanblock (vm_address_t blockoff, struct node *dp, int idx,
 	      const char *name, size_t namelen, enum lookup_type type,
@@ -417,12 +439,7 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
     {
       entry = (struct ext2_dir_entry_2 *)currentoff;
 
-      if (!le16toh (entry->rec_len)
-	  || le16toh (entry->rec_len) % EXT2_DIR_PAD
-	  || entry->name_len > EXT2_NAME_LEN
-	  || currentoff + le16toh (entry->rec_len) > blockaddr + DIRBLKSIZ
-	  || EXT2_DIR_REC_LEN (entry->name_len) > le16toh (entry->rec_len)
-	  || memchr (entry->name, '\0', entry->name_len))
+      if (!dir_entry_valid (currentoff, blockaddr))
 	{
 	  ext2_warning ("bad directory entry: inode: %" PRIu64 " offset: %lu",
 			dp->cache_id,
@@ -641,18 +658,53 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   switch (ds->stat)
     {
     case TAKE:
-      /* We are supposed to consume this slot. */
-      assert_backtrace (le32toh (ds->entry->inode) == 0
-			&& le16toh (ds->entry->rec_len) >= needed);
+      /* We are supposed to consume this slot.  A refreshed
+	 torn entry can make its rec_len unusable, so check
+	 it (and the entry shape) instead of asserting: fail
+	 with EIO like the COMPRESS tail validation below.  */
+      if (le32toh (ds->entry->inode) != 0
+	  || !dir_entry_valid ((vm_address_t) ds->entry,
+			       ds->mapbuf + ds->idx * DIRBLKSIZ)
+	  || le16toh (ds->entry->rec_len) < needed)
+	{
+	  ext2_warning ("bad directory entry: inode: %" PRIu64
+			" offset: %lu",
+			dp->cache_id,
+			(unsigned long) ((vm_address_t) ds->entry
+					   - ds->mapbuf));
+	  dirblock_release_access (blk);
+	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  ds->mapbuf = 0;
+	  ds->mapextent = 0;
+	  ds->type = LOOKUP;
+	  return EIO;
+	}
 
       new = ds->entry;
       break;
 
     case SHRINK:
       /* We are supposed to take the extra space at the end
-	 of this slot. */
+	 of this slot.  As in TAKE, a torn entry must fail
+	 with EIO before the split writes anything.  */
       oldneeded = EXT2_DIR_REC_LEN (ds->entry->name_len);
-      assert_backtrace (le16toh (ds->entry->rec_len) - oldneeded >= needed);
+      if (le32toh (ds->entry->inode) == 0
+	  || !dir_entry_valid ((vm_address_t) ds->entry,
+			       ds->mapbuf + ds->idx * DIRBLKSIZ)
+	  || le16toh (ds->entry->rec_len) - oldneeded < needed)
+	{
+	  ext2_warning ("bad directory entry: inode: %" PRIu64
+			" offset: %lu",
+			dp->cache_id,
+			(unsigned long) ((vm_address_t) ds->entry
+					   - ds->mapbuf));
+	  dirblock_release_access (blk);
+	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  ds->mapbuf = 0;
+	  ds->mapextent = 0;
+	  ds->type = LOOKUP;
+	  return EIO;
+	}
 
       new = (struct ext2_dir_entry_2 *) ((vm_address_t) ds->entry + oldneeded);
 
@@ -667,6 +719,46 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	 for the new entry. */
       fromoff = tooff = (vm_address_t) ds->entry;
 
+      /* Validate the whole tail before mutating anything, with
+	 dir_entry_valid, the same predicate the dirsearch scan
+	 applies.  The scan validated this block when it chose
+	 COMPRESS, but the mapping can be refreshed between scan
+	 and compress, and a torn block (interrupted earlier
+	 edit) can carry a zero or
+	 otherwise bogus rec_len: without validation the loop either
+	 never advances (zero rec_len spins in memmove holding the
+	 node lock) or copies out of bounds (oversized rec_len), and
+	 breaking out mid-copy as a previous guard did installs the
+	 new entry over live entries past the corruption.  Fail with
+	 EIO before any mutation instead, like the readers.  */
+      while (fromoff < (vm_address_t) ds->entry + DIRBLKSIZ)
+	{
+	  struct ext2_dir_entry_2 *from = (struct ext2_dir_entry_2 *)fromoff;
+	  size_t fromreclen = le16toh (from->rec_len);
+
+	  if (!dir_entry_valid (fromoff, (vm_address_t) ds->entry))
+	    {
+	      ext2_warning ("bad directory entry: inode: %" PRIu64
+			    " offset: %lu",
+			    dp->cache_id,
+			    (unsigned long) (fromoff
+					       - (vm_address_t) ds->entry
+					       + ds->idx * DIRBLKSIZ));
+	      /* Give up the journal reservation taken above before
+		 failing: commit would otherwise log its empty shadow
+		 as the edited block (and the commit walk asserts
+		 that an awaiting buffer was never given up).  */
+	      dirblock_release_access (blk);
+	      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	      ds->mapbuf = 0;
+	      ds->mapextent = 0;
+	      ds->type = LOOKUP;
+	      return EIO;
+	    }
+	  fromoff += fromreclen;
+	}
+
+      fromoff = (vm_address_t) ds->entry;
       while (fromoff < (vm_address_t) ds->entry + DIRBLKSIZ)
 	{
 	  struct ext2_dir_entry_2 *from = (struct ext2_dir_entry_2 *)fromoff;

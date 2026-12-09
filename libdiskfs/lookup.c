@@ -125,6 +125,12 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 
   if (l_flags == REMOVE || l_flags == RENAME)
     assert_backtrace (np);
+  /* SPEC_DOTDOT|LOOKUP consumes DP, so its result must be taken;
+     with np == NULL the cache-hit branch below would release the
+     cached node and then unlock DP a second time.  The only caller
+     (checkpath) always passes a result pointer.  */
+  if ((l_flags & ~SPEC_DOTDOT) == LOOKUP && (l_flags & SPEC_DOTDOT))
+    assert_backtrace (np);
 
   if (!S_ISDIR (dp->dn_stat.st_mode))
     {
@@ -206,6 +212,26 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 	  diskfs_nrele (cached);
 	else
 	  diskfs_nput (cached);
+
+      /* SPEC_DOTDOT|LOOKUP consumes DP (unlock + drop its reference)
+	 on the hard path; the cache path must do the same.  Leaving DP
+	 locked makes checkpath leak every ancestor lock, and
+	 diskfs_rename_dir then deadlocks re-locking FDP/TDP.  The
+	 cached parent is already locked by diskfs_cached_lookup.
+	 diskfs_nrele never unlocks, so unlock first, exactly as the
+	 hard path does.  A cached ".." naming DP itself (cached == dp)
+	 is a self-parent, impossible on a healthy tree: checkpath
+	 consumes DP into its next step, so returning DP untouched
+	 would spin on it forever and never reach the root test.  The
+	 hard path fails the same way, so fail loudly here instead of
+	 hanging; the corrupt entry is left for fsck. */
+      if ((l_flags & ~SPEC_DOTDOT) == LOOKUP
+	  && (l_flags & SPEC_DOTDOT))
+	{
+	  assert_backtrace (cached != dp);
+	  pthread_mutex_unlock (&dp->lock);
+	  diskfs_nrele (dp);
+	}
 
       if (ds)
 	diskfs_null_dirstat (ds);

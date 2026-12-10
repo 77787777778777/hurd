@@ -184,6 +184,14 @@ int ipv6_addr_type(struct in6_addr *addr)
 		return type;
 	}
 	
+	/* Unique local addresses (fc00::/7, RFC 4193): site-local scope.
+	   This classifier predates ULAs, so fd00::/8 fell through
+	   to RESERVED and neighbour discovery silently ignored
+	   solicitations from ULA sources (two Hurd guests could
+	   never resolve each other's ULAs). */
+	if ((st & __constant_htonl(0xFE000000)) == __constant_htonl(0xFC000000))
+		return (IPV6_ADDR_SITELOCAL | IPV6_ADDR_UNICAST);
+
 	if ((st & __constant_htonl(0xFFC00000)) == __constant_htonl(0xFE800000))
 		return (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_UNICAST);
 

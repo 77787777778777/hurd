@@ -260,6 +260,7 @@ ndisc_build_ll_hdr(struct sk_buff *skb, struct device *dev,
 {
 	unsigned char ha[MAX_ADDR_LEN];
 	unsigned char *h_dest = NULL;
+	int i;
 
 	skb_reserve(skb, (dev->hard_header_len + 15) & ~15);
 
@@ -268,6 +269,24 @@ ndisc_build_ll_hdr(struct sk_buff *skb, struct device *dev,
 			ndisc_mc_map(daddr, ha, dev, 1);
 			h_dest = ha;
 		} else if (neigh) {
+			/* An entry with no cached address yet has a zero
+			   ha; emitting it makes an unanswerable frame.
+			   Drop the packet rather than sending to 00:00...
+			   (neigh_event_ns returns no neighbour for this
+			   case, so solicited replies use multicast).
+
+			   NOARP and PERMANENT entries keep their address
+			   even when it is all zero: loopback and
+			   point-to-point devices legitimately have no
+			   usable hardware address, and their replies go
+			   out through the device itself. */
+			if (!(neigh->nud_state&(NUD_NOARP|NUD_PERMANENT))) {
+				for (i = 0; i < dev->addr_len; i++)
+					if (neigh->ha[i])
+						break;
+				if (i == dev->addr_len)
+					return 0;
+			}
 			h_dest = neigh->ha;
 		} else {
 			neigh = neigh_lookup(&nd_tbl, daddr, dev);
@@ -969,10 +988,26 @@ int ndisc_rcv(struct sk_buff *skb, unsigned long len)
 				neigh = ndisc_recv_ns(saddr, skb);
 
 				if (neigh) {
-					ndisc_send_na(dev, neigh, saddr, &ifp->addr, 
+					ndisc_send_na(dev, neigh, saddr, &ifp->addr,
 						      ifp->idev->cnf.forwarding, 1, inc, inc);
 					neigh_release(neigh);
+				} else if (!inc) {
+					/* No usable neighbour (for example an NS
+					   with no SLLAO): answer the solicited
+					   node's multicast group so the solicitor
+					   still learns our address, instead of
+					   a unicast frame to a zero MAC. */
+					struct in6_addr maddr;
+
+					addrconf_addr_solict_mult_new(saddr, &maddr);
+					ndisc_send_na(dev, NULL, &maddr, &ifp->addr,
+						      ifp->idev->cnf.forwarding, 0, 1, 1);
 				}
+				/* A multicast NS without a usable neighbour gets
+				   no answer: the multicast destination is the
+				   solicited-node group of the target, not of
+				   the source, so there is no group to answer
+				   on. The solicitor retries. */
 			}
 		} else {
 			struct inet6_dev *in6_dev = ipv6_get_idev(dev);
@@ -998,6 +1033,12 @@ int ndisc_rcv(struct sk_buff *skb, unsigned long len)
 						ndisc_send_na(dev, neigh, saddr, &msg->target,
 							      0, 1, 0, inc);
 						neigh_release(neigh);
+					} else if (!inc) {
+						struct in6_addr maddr;
+
+						addrconf_addr_solict_mult_new(saddr, &maddr);
+						ndisc_send_na(dev, NULL, &maddr, &msg->target,
+							      0, 0, 1, 1);
 					}
 				} else {
 					/* Hack. It will be freed upon exit from

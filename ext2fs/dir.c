@@ -116,6 +116,30 @@ dirstat_unmap (struct dirstat *ds)
   ds->type = LOOKUP;
 }
 
+/* Reconcile DP's cached count for block BLK with COUNT just
+   scanned/counted from the block, storing COUNT on match
+   (or when unknown, -1).  On mismatch, log it, invalidate
+   only BLK (edits desync only their own block), and return
+   EIO.  Callers run under the node lock, so this must
+   never assert: aborting would strand every later thread
+   on that lock forever.  */
+static error_t
+dirents_reconcile (struct node *dp, int blk, int count)
+{
+  int cached = diskfs_node_disknode (dp)->dirents[blk];
+
+  if (cached != -1 && cached != count)
+    {
+      ext2_warning ("dirents mismatch: inode: %" PRIu64
+		    " block: %d cached: %d scanned: %d",
+		    dp->cache_id, blk, cached, count);
+      diskfs_node_disknode (dp)->dirents[blk] = -1;
+      return EIO;
+    }
+  diskfs_node_disknode (dp)->dirents[blk] = count;
+  return 0;
+}
+
 /* Report whether ENTRY fits inside the directory block
    [BLOCK, BLOCK + DIRBLKSIZ): rec_len is nonzero and aligned, the
    name fits both the entry and EXT2_NAME_LEN without a NUL, and
@@ -539,16 +563,23 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
 	  for (i = 0; i < dp->dn_stat.st_size/DIRBLKSIZ; i++)
 	    diskfs_node_disknode (dp)->dirents[i] = -1;
 	}
-      /* Make sure the count is correct if there is one now. */
-      assert_backtrace (diskfs_node_disknode (dp)->dirents[idx] == -1
-	      || diskfs_node_disknode (dp)->dirents[idx] == nentries);
-      diskfs_node_disknode (dp)->dirents[idx] = nentries;
+      /* Reconcile the full-block scan (see helper).  */
+      {
+	error_t err = dirents_reconcile (dp, idx, nentries);
+	if (err)
+	  return err;
+      }
 
       return ENOENT;
     }
 
-  /* We have found the required name. */
-
+  /* We have found the required name.  The scan stopped
+     early, so nentries is a prefix count, not the block
+     total: never compare it to the cached count here.
+     Refresh instead if the cache is known-stale for this
+     block? No: a found entry proves nothing about the
+     tail.  Leave the cached count alone; a later full
+     scan or recount reconciles it.  */
   if (ds && type == CREATE)
     ds->type = LOOKUP;		/* it's invalid now */
   else if (ds && (type == REMOVE || type == RENAME))
@@ -1101,10 +1132,10 @@ count_dirents (struct node *dp, block_t nb, char *buf)
 	return EIO;
     }
 
-  assert_backtrace (diskfs_node_disknode (dp)->dirents[nb] == -1
-	  || diskfs_node_disknode (dp)->dirents[nb] == count);
-  diskfs_node_disknode (dp)->dirents[nb] = count;
-  return 0;
+  /* Sole caller (get_directs) calls only for -1 blocks,
+     under the node lock, so a known count cannot disagree
+     here; reconcile anyway as a guard (see helper).  */
+  return dirents_reconcile (dp, nb, count);
 }
 
 /* Returned directory entries are aligned to blocks this many bytes long.

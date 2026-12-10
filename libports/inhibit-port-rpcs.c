@@ -44,7 +44,7 @@ ports_inhibit_port_rpcs (void *portstruct)
 	  if (rpc->thread == self)
 	    this_rpc = rpc;
 	  else
-	    _ports_cancel_batch_add (&batch, rpc->thread);
+	    _ports_cancel_batch_add (&batch, rpc);
 	}
 
       /* Block new RPCs while _ports_lock is dropped for the cancels,

@@ -27,6 +27,13 @@ ports_end_rpc (void *port, struct rpc_info *info)
 
   pthread_mutex_lock (&_ports_lock);
 
+  /* If a cancel for this RPC is in flight (batched after
+     _ports_lock was dropped), wait for it to land before unlinking
+     and clearing the cancellation flag below: otherwise the late
+     cancel would set the flag on this thread after the clear, to
+     fire spuriously in an unrelated later RPC.  See cancel-batch.c.  */
+  _ports_cancel_wait_clear (info);
+
   if (info->notifies)
     _ports_remove_notified_rpc (info);
 

@@ -513,27 +513,44 @@ void _ports_complete_deallocate (struct port_info *);
 error_t _ports_create_port_internal (struct port_class *, struct port_bucket *,
 				     size_t, void *, int);
 
-/* Batch of thread handles to cancel after _ports_lock is released.
+/* Batch of RPCs to cancel after _ports_lock is released.
    hurd_thread_cancel can block indefinitely (thread_suspend on a thread
    in an uninterruptible kernel wait), so it must never run while
    _ports_lock is held: the uninterruptible wait is typically a pagein
    that only a thread blocked on _ports_lock (ports_begin_rpc in the
-   pager demuxer) can answer.  Collect the handles under the lock,
-   cancel them outside it.  */
+   pager demuxer) can answer.  Collect the RPCs under the lock, cancel
+   them outside it.
+
+   While a batch is in flight its RPCs are marked (see
+   _ports_cancel_inflight in cancel-batch.c): ports_end_rpc waits for
+   the mark to clear before it unlinks the RPC and clears the thread's
+   cancellation flag.  Without the mark the RPC could end in the
+   window between the unlock and the cancel, and the late cancel would
+   set the flag on the idle (or next-RPC) thread, to fire spuriously
+   at its next cancellation point.  The marks live inside libports, so
+   struct rpc_info keeps its ABI.  */
 struct _ports_cancel_batch
 {
 #define _PORTS_CANCEL_BATCH 64
   thread_t stack[_PORTS_CANCEL_BATCH];
+  struct rpc_info *stack_rpcs[_PORTS_CANCEL_BATCH];
   thread_t *threads;		/* heap copy once grown, else 0 */
+  struct rpc_info **rpcs;	/* heap copy once grown, else 0 */
   unsigned count;
   unsigned cap;
 };
 
-/* Add THREAD to BATCH (drops the entry silently on ENOMEM: the RPC is
+/* Add RPC to BATCH (drops the entry silently on ENOMEM: the RPC is
    then merely not accelerated, it still drains via the callers' waits).
-   Must be called with _ports_lock held.  */
-void _ports_cancel_batch_add (struct _ports_cancel_batch *batch, thread_t thread);
-/* Cancel every handle in BATCH and release its storage.  */
+   Must be called with _ports_lock held; marks RPC as cancel-in-flight.  */
+void _ports_cancel_batch_add (struct _ports_cancel_batch *batch,
+			      struct rpc_info *rpc);
+/* Cancel every RPC in BATCH outside _ports_lock, then unmark them
+   under _ports_lock and broadcast _ports_block.  Call with
+   _ports_lock NOT held.  */
 void _ports_cancel_batch_run (struct _ports_cancel_batch *batch);
+/* Wait (on _ports_block, _ports_lock held) until RPC's cancel is no
+   longer in flight.  Called by ports_end_rpc before hurd_check_cancel.  */
+void _ports_cancel_wait_clear (struct rpc_info *rpc);
 
 #endif

@@ -35,7 +35,7 @@ ports_interrupt_rpcs (void *portstruct)
     {
       if (rpc->thread != self)
 	{
-	  _ports_cancel_batch_add (&batch, rpc->thread);
+	  _ports_cancel_batch_add (&batch, rpc);
 	  _ports_record_interruption (rpc);
 	}
     }

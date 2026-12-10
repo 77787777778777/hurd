@@ -46,7 +46,7 @@ ports_interrupt_notified_rpcs (void *object,
 	      if (req->pending)
 		{
 		  req->pending--;
-		  _ports_cancel_batch_add (&batch, req->rpc->thread);
+		  _ports_cancel_batch_add (&batch, req->rpc);
 		}
 	    break;
 	  }

@@ -50,7 +50,7 @@ ports_inhibit_class_rpcs (struct port_class *class)
 	      if (rpc->thread == self)
 		this_one = 1;
 	      else
-		_ports_cancel_batch_add (&batch, rpc->thread);
+		_ports_cancel_batch_add (&batch, rpc);
 	    }
 	}
       pthread_rwlock_unlock (&_ports_htable_lock);

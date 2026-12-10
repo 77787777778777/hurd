@@ -764,8 +764,29 @@ struct neighbour * neigh_event_ns(struct neigh_table *tbl,
 	struct neighbour *neigh;
 
 	neigh = __neigh_lookup(tbl, saddr, dev, lladdr || !dev->addr_len);
-	if (neigh)
-		neigh_update(neigh, lladdr, NUD_STALE, 1, 1);
+	if (neigh && neigh_update(neigh, lladdr, NUD_STALE, 1, 1) < 0) {
+		/* Only the "no address known" refusal is fatal here: the
+		   caller would build an answer from neigh->ha, which is
+		   still zero, and send it to a zero destination MAC. That
+		   happens for an NS with no SLLAO against an entry with no
+		   cached address yet. Returning no neighbour makes the
+		   caller answer on the solicitor's multicast group instead
+		   (see ndisc_rcv).
+
+		   Other refusals (NOARP or PERMANENT entries) keep the
+		   neighbour: it already holds the address the caller needs
+		   to answer, and dropping it would silence the reply. The
+		   reference stays with the caller in that case. */
+		if (lladdr || (neigh->nud_state&NUD_VALID))
+			return neigh;
+
+		/* The entry stays in the table; refresh used so the periodic
+		   GC reaps it on gc_staletime from this packet rather than
+		   from creation. */
+		neigh->used = jiffies;
+		neigh_release(neigh);
+		return NULL;
+	}
 	return neigh;
 }
 

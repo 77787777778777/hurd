@@ -209,7 +209,9 @@ extern void			neigh_sysctl_unregister(struct neigh_parms *p);
 
 static __inline__ void neigh_release(struct neighbour *neigh)
 {
-	if (atomic_dec_and_test(&neigh->refcnt) && neigh->tbl == NULL)
+	/* NULL-tolerant: neigh_event_ns() may return no neighbour on a
+	   refused refresh, and not every caller checks before releasing. */
+	if (neigh && atomic_dec_and_test(&neigh->refcnt) && neigh->tbl == NULL)
 		neigh_destroy(neigh);
 }
 

@@ -32,9 +32,9 @@
 /*
   Worker pool for the server functions.
 
-  A single thread receives messages from the port bucket and puts them
-  into a queue.  A fixed number of consumers actually execute the
-  server functions and send the reply.
+  A pool of receiving threads gets messages from the port bucket and
+  puts them into a queue.  A fixed number of consumers actually
+  execute the server functions and send the reply.
 
   The requests to an object O have to be processed in the order they
   were received.  To this end, each worker has a local queue and a
@@ -69,9 +69,9 @@ struct worker
   unsigned long tag;	/* tag of the object we are working on */
 };
 
-/* This is the queue for incoming requests.  A single thread receives
-   messages from the port set, looks the service routine up, and
-   enqueues the request here.  */
+/* This is the queue for incoming requests.  The receiving threads
+   (more than one: see service_paging_requests) look the service
+   routine up, and enqueue the request here.  */
 struct pager_requests
 {
   struct port_bucket *bucket;
@@ -209,8 +209,9 @@ worker_func (void *arg)
 	if (requests->workers[i].tag
 	    == (unsigned long) request_inp (r)->msgh_local_port)
 	  {
-	    /* Some other thread is working on that object.  Delegate
-	       the request to that worker.  */
+	    /* Some other thread is working on that object; delegate
+	       to it.  It is busy in a handler (a sleeping worker's
+	       tag is always 0) and rechecks its queue on return.  */
 	    queue_enqueue (&requests->workers[i].queue, &r->item);
 	    goto get_request_locked;
 	  }
@@ -303,9 +304,18 @@ service_paging_requests (void *arg)
     return pager_demuxer (requests, inp, outp);
   }
 
-  ports_manage_port_operations_one_thread (requests->bucket,
-					   demuxer,
-					   0);
+  /* Use the multithread manager, not the one-thread variant.  The
+     receiving thread is the only consumer of the pager port set; if
+     it blocks in userspace, every later message (including the
+     lock_completed a synchronous lock waiter needs) queues in the
+     kernel forever.  The manager keeps another thread in the
+     receive whenever one is stuck; the thread timeout retires
+     burst-spawned receivers when idle. */
+  ports_manage_port_operations_multithread (requests->bucket,
+					    demuxer,
+					    30 * 1000,
+					    0,
+					    0);
   /* Not reached.  */
   return NULL;
 }

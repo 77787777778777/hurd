@@ -20,12 +20,19 @@
 #include <error.h>
 #include <errno.h>
 #include <stddef.h>
+#include <unistd.h>
 
 #include "diskfs.h"
 #include <hurd/ports.h>
 #include <hurd/sigpreempt.h>
 #include <mach.h>
 #include "diskfs-pager.h"
+
+/* Exit status for a disk-image fault with no recoverable jump buffer
+   (see fault_handler).  128 + signal mirrors the shell convention for
+   death by signal, so a translator dying this way is distinguishable
+   from an ordinary error exit in logs. */
+#define DISK_FAULT_EXIT_BASE 128
 
 __thread struct disk_image_user *diskfs_exception_diu;
 
@@ -112,39 +119,36 @@ fault_handler (int sig, long int sigcode, struct sigcontext *scp)
      because the signal preemptor only fires for those addresses.  */
   offset = disk_image_offset ((vm_address_t) sigcode);
 
-#ifndef NDEBUG
   if (diskfs_exception_diu == NULL)
+    /* A fault outside any diskfs_catch_exception region has no
+       jump buffer to recover to.  Log and exit: silently
+       corrupting state is worse, and _exit needs no signal
+       delivery (the faulting signal is blocked in the handler,
+       so a re-raise would never arrive).  Fatal in every build. */
     {
-      error (0, 0,
-	     "BUG: unexpected fault on disk image (%d, %#lx) in [%#lx,%#lx)"
-	     " eip %#zx err %#x",
-	     sig, sigcode,
-	     preemptor.first, preemptor.last,
-	     scp->sc_pc, scp->sc_error);
-      assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
-      err = pager_get_error (diskfs_disk_pager, offset);
-      assert_backtrace (err);
-      assert_perror_backtrace (err);
+      pager_fault_log ("disk image (no catch)", sigcode, scp->sc_error, 1);
+      _exit (DISK_FAULT_EXIT_BASE + sig);
     }
-#endif
 
   env = &diskfs_exception_diu->env;
 
   /* Clear the record, since the faulting thread will not.  */
   diskfs_exception_diu = diskfs_exception_diu->next;
 
-  /* Fetch the error code from the pager.  */
-  assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
-  err = pager_get_error (diskfs_disk_pager, offset);
+  /* Fetch the error code from the pager (peek: trylock, no growth;
+     see pager_peek_error).  Any fault with no recorded page error
+     -- a different sc_error, or a cleared/never-recorded page --
+     reports EIO below, so one bad page fails one operation.
+     Logging here is signal-context: pager_fault_log only, since
+     error() takes malloc/stdio locks the faulting thread may hold. */
+  err = pager_peek_error (diskfs_disk_pager, offset);
   if (err == 0)
     {
-      /* The pager has no error recorded for this page.  A concurrent
-	 successful page-in may have cleared the error that was recorded for
-	 this page before we got here.  The kernel did report a memory error
-	 for the access, so report EIO to the faulting thread instead of
-	 aborting the translator: the operation that faulted fails with EIO
-	 but the filesystem stays alive.  */
-      error (0, EIO, "no pager error for disk image offset %#lx", offset);
+      /* No recorded error for this page (cleared by a concurrent
+	 page-in, never recorded, or a non-EKERN_MEMORY_ERROR code).
+	 The access failed, so report EIO: one bad page fails one
+	 operation and the filesystem stays alive. */
+      pager_fault_log ("disk image (no pager error)", offset, scp->sc_error, 0);
       err = EIO;
     }
 

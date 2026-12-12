@@ -96,6 +96,32 @@ _pager_mark_object_error(struct pager *pager,
     *p = SET_PM_ERROR (*p, page_error);
 }
 
+/* Signal-context variant of pager_get_error, for the fault
+   handlers in pager-memcpy.c and libdiskfs/disk-pager.c.  Must not
+   block on p->interlock (its holder may wait on work this fault's
+   exception reply unblocks) nor grow the pagemap (allocates).  A
+   trylock gives both: every pagemap writer -- resize in
+   data-request, free in _pager_free_structure (terminate, clean,
+   init takeover) -- holds interlock, so while trylock succeeds
+   the array cannot be freed or reallocated under the read.
+   Contention and out-of-range read as "no recorded error", which
+   callers fall back to EIO for. */
+error_t
+pager_peek_error (struct pager *p, vm_address_t addr)
+{
+  vm_size_t page = addr / vm_page_size;
+  error_t err = 0;
+
+  if (pthread_mutex_trylock (&p->interlock))
+    return 0;
+
+  if (page < p->pagemapsize)
+    err = _pager_page_errors[PM_ERROR(p->pagemap[page])];
+
+  pthread_mutex_unlock (&p->interlock);
+  return err;
+}
+
 /* Tell us what the error (set with mark_object_error) for 
    pager P is on page ADDR. */
 error_t

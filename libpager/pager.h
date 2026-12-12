@@ -172,6 +172,31 @@ pager_shutdown (struct pager *pager);
 error_t
 pager_get_error (struct pager *p, vm_address_t addr);
 
+/* Signal-context variant of pager_get_error: never blocks and
+   never allocates (trylock, no pagemap growth; a
+   contended or out-of-range page reads as no recorded error).  For
+   use from fault handlers, where blocking on the interlock would
+   stall the exception reply and growing the pagemap would allocate
+   in signal context. */
+error_t
+pager_peek_error (struct pager *p, vm_address_t addr);
+
+/* Report an unexpected pager fault from signal-handler context;
+   implemented in pager-memcpy.c.  Avoids error()/stdio stream locks,
+   which the faulting thread may already hold and which would
+   self-deadlock the handler: formats into a stack buffer with
+   snprintf and writes with write(2).  snprintf is not on the POSIX
+   async-signal-safe list, but it performs no allocation and takes
+   no locks, so in practice it cannot block on the faulting thread;
+   Reports are rate-limited process-wide
+   for the non-fatal callers; pass FORCE nonzero to always emit (the
+   disk-pager no-catch path before _exit).  Provided for the disk
+   pager in libdiskfs, which is a libpager client and faults in
+   signal context the same way. */
+void
+pager_fault_log (const char *func, unsigned long addr, unsigned int code,
+		 int force);
+
 /* Try to copy *SIZE bytes between the region OTHER points to
    and the region at OFFSET in the pager indicated by PAGER and MEMOBJ.
    If PROT is VM_PROT_READ, copying is from the pager to OTHER;

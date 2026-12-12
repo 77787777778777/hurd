@@ -23,6 +23,46 @@
 #include <sys/mman.h>
 #include <string.h>
 #include <assert-backtrace.h>
+#include <errno.h>
+#include <unistd.h>
+#include <stdio.h>
+
+/* Shared with libpager's pager_fault_log (libpager/pager-memcpy.c):
+   the report budget and buffer size are duplicated here because this
+   library cannot link libpager (boot has no libpager), so the local
+   logger below cannot share the definitions.  Keep the values in
+   sync by hand. */
+#define MEMOBJ_FAULT_LOG_MAX 10
+#define MEMOBJ_FAULT_LOG_BUFSIZE 160
+
+/* Report an unexpected fault from signal-handler context: local
+   copy of libpager's pager_fault_log (contract: libpager/pager.h),
+   duplicated because libstore is linked into `boot`, which does
+   not link libpager.  The budget counter is therefore separate
+   from libpager's: each library silences its own reports after
+   MEMOBJ_FAULT_LOG_MAX. */
+static void
+memobj_fault_log (unsigned long addr, unsigned int code)
+{
+  /* Kept in sync with pager_fault_log in libpager/pager-memcpy.c. */
+  static int unexpected_faults;
+  char buf[MEMOBJ_FAULT_LOG_BUFSIZE];
+  int len;
+
+  if (__atomic_add_fetch (&unexpected_faults, 1, __ATOMIC_RELAXED)
+      > MEMOBJ_FAULT_LOG_MAX)
+    return;
+
+  len = snprintf (buf, sizeof buf,
+		  "memobj_copy: fault at %#lx with error %#x,"
+		  " reporting EIO\n", addr, code);
+  if (len > 0)
+    {
+      if ((size_t) len >= sizeof buf)
+	len = sizeof buf - 1;
+      (void) write (STDERR_FILENO, buf, len);
+    }
+}
 
 
 /* Return a new store in STORE referring to the memory object MEMOBJ.
@@ -56,12 +96,17 @@ memobj_memcpy (memory_object_t memobj,
   vm_size_t windowsize = 8 * vm_page_size;
   size_t to_copy = *size;
   error_t err;
+  /* Offset of the current copy position within its page, lifted out
+     of copy() so fault() can subtract it: the window is mapped at
+     offset - pageoff, so bytes copied before a fault are
+     sigcode - window - pageoff, not sigcode - window. */
+  size_t pageoff = 0;
 
   error_t copy (struct hurd_signal_preemptor *preemptor)
     {
       while (to_copy > 0)
 	{
-	  size_t pageoff = offset & (vm_page_size - 1);
+	  pageoff = offset & (vm_page_size - 1);
 
 	  if (window)
 	    /* Deallocate the old window.  */
@@ -101,9 +146,25 @@ memobj_memcpy (memory_object_t memobj,
   jmp_buf buf;
   void fault (int signo, long int sigcode, struct sigcontext *scp)
     {
-      assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
+      /* This copy has failed whatever sc_error says: report EIO
+	 and let the caller retry or fail (see pager-memcpy.c).
+	 Bytes copied before the fault are sigcode - window -
+	 pageoff; clamp to the window and to what remains so a
+	 stray sigcode cannot underflow to_copy.  Signal context:
+	 memobj_fault_log, since error() takes malloc/stdio locks
+	 the faulting thread may hold. */
+      size_t inwindow = sigcode - window;
+      size_t copied = inwindow > pageoff ? inwindow - pageoff : 0;
+
+      if (copied > windowsize)
+	copied = windowsize;
+      if (copied > to_copy)
+	copied = to_copy;
+
+      if (scp->sc_error != EKERN_MEMORY_ERROR)
+	memobj_fault_log (sigcode, scp->sc_error);
       err = EIO;
-      to_copy -= sigcode - window;
+      to_copy -= copied;
       siglongjmp (buf, 1);
     }
 

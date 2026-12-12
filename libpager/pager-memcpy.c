@@ -22,11 +22,54 @@
 #include <hurd/sigpreempt.h>
 #include <assert-backtrace.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <stdio.h>
 
 /* Start using vm_copy over memcpy when we have that many page. This is
    roughly the L1 cache size.  (This value *cannot* be less than
    vm_page_size.) */
 #define VMCOPY_BETTER_THAN_MEMCPY (8*vm_page_size)
+
+/* Maximum number of unexpected-fault reports emitted from signal
+   context by pager_memcpy and the disk pager (see pager_fault_log).
+   The matching literal in libstore/memobj.c must stay in sync: that
+   library cannot link libpager (boot has no libpager), so it carries
+   a local copy of the logger with its own budget. */
+#define PAGER_FAULT_LOG_MAX 10
+#define PAGER_FAULT_LOG_BUFSIZE 160
+
+/* Report an unexpected pager fault from signal-handler context
+   (contract: pager.h).  The report budget is shared between
+   pager_memcpy and the disk pager so a fault storm cannot flood
+   stderr; FORCE bypasses it for the disk-pager no-catch path,
+   whose single report precedes a fatal _exit and must not be
+   silenced by earlier non-fatal faults. */
+void
+pager_fault_log (const char *func, unsigned long addr, unsigned int code,
+		 int force)
+{
+  /* Kept in sync with the local copy in libstore/memobj.c, which
+     cannot link libpager (see there). */
+  static int unexpected_faults;
+  char buf[PAGER_FAULT_LOG_BUFSIZE];
+  int len;
+
+  if (!force
+      && __atomic_add_fetch (&unexpected_faults, 1, __ATOMIC_RELAXED)
+	 > PAGER_FAULT_LOG_MAX)
+    return;
+
+  len = snprintf (buf, sizeof buf,
+		  "%s: fault at %#lx with error %#x, reporting EIO\n",
+		  func, addr, code);
+  if (len > 0)
+    {
+      if ((size_t) len >= sizeof buf)
+	len = sizeof buf - 1;
+      (void) write (STDERR_FILENO, buf, len);
+    }
+}
 
 /* Try to copy *SIZE bytes between the region OTHER points to
    and the region at OFFSET in the pager indicated by PAGER and MEMOBJ.
@@ -47,6 +90,11 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 #define MEMCPY_WINDOW_DEFAULT_SIZE (32 * vm_page_size)
   vm_address_t window;
   vm_size_t window_size;
+  /* Offset of the current copy position within its page.  Lifted out
+     of do_memcpy so the fault handler can subtract it: the window is
+     mapped at offset - pageoff, so bytes copied before a fault are
+     sigcode - window - pageoff, not sigcode - window. */
+  size_t pageoff = 0;
 
   error_t do_vm_copy (void)
     {
@@ -124,7 +172,7 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 
 	  do
 	    {
-	      size_t pageoff = offset & (vm_page_size - 1);
+	      pageoff = offset & (vm_page_size - 1);
 	      size_t copy_count = window_size - pageoff;
 
 	      /* Map in and copy a standard-sized window, unless that is
@@ -198,9 +246,47 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
   jmp_buf buf;
   void fault (int signo, long int sigcode, struct sigcontext *scp)
     {
-      assert_backtrace (scp->sc_error == EKERN_MEMORY_ERROR);
-      err = pager_get_error (pager, sigcode - window + offset);
-      n -= sigcode - window;
+      /* The signal preemptor only fires for addresses inside the mapping
+	 window installed by do_memcpy, and sigcode is the faulting address
+	 within it.  The window is mapped at offset - pageoff and the copy
+	 starts at window + pageoff, so the bytes copied before the fault
+	 are sigcode - window - pageoff; the pager error is recorded at
+	 the object offset of the faulting page, offset + that count.
+	 Clamp the count to the window and to the bytes still to copy so
+	 a stray sigcode cannot corrupt the caller-visible *SIZE
+	 accounting (or underflow n). */
+      size_t inwindow = sigcode - window;
+      size_t copied = inwindow > pageoff ? inwindow - pageoff : 0;
+
+      if (copied > window_size)
+	copied = window_size;
+      if (copied > n)
+	copied = n;
+
+      if (scp->sc_error == EKERN_MEMORY_ERROR)
+	/* Signal context: pager_peek_error (mark-error.c) may
+	   neither block nor grow the pagemap. */
+	err = pager_peek_error (pager, offset + copied);
+      else
+	{
+	  /* The kernel is not obliged to report EKERN_MEMORY_ERROR for
+	     every pager fault; a different sc_error means this copy
+	     failed with no recorded pager error.  Fail just this copy
+	     with EIO (mirrors libdiskfs/disk-pager.c): the caller
+	     reports the I/O error and the translator stays alive.
+	     pager_fault_log because error() would take malloc/stdio
+	     locks the faulting thread may already hold. */
+	  pager_fault_log ("pager_memcpy", sigcode, scp->sc_error, 0);
+	  err = EIO;
+	}
+
+      if (err == 0)
+	/* EKERN_MEMORY_ERROR with no pager error recorded (a
+	   concurrent pagein may have cleared it): the access
+	   failed, so EIO, never implied success. */
+	err = EIO;
+
+      n -= copied;
       vm_deallocate (mach_task_self (), window, window_size);
       siglongjmp (buf, 1);
     }

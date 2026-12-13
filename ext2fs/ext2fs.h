@@ -534,19 +534,30 @@ boffs_ptr (off_t offset)
   return ptr;
 }
 
-/* pointer to in-memory block --> byte offset on disk */
+/* pointer to in-memory block --> byte offset on disk
+
+   Lock-free slot->block read.  Every caller holds a disk-cache
+   reference on PTR's slot (via disk_cache_block_ref/dino_ref or an
+   explicit disk_cache_block_ref_ptr), and a referenced slot cannot
+   be re-associated: pop only hands out ref_count==0 slots, so the
+   block field is stable for the caller's lifetime.  The old code
+   took disk_cache_lock (and the ihash was never even consulted:
+   the slot index comes from the pointer arithmetic) on every poke
+   and journal reservation -- the hottest metadata paths.  The
+   DC_FIXED superblock/group slots are likewise immutable once
+   mapped.  block_t is a naturally aligned 32-bit load, so the read
+   itself cannot tear.  Callers without a reference must not use
+   this: the value could name the previous occupant of the slot. */
 EXT2FS_EI off_t
 bptr_offs (void *ptr)
 {
   vm_offset_t mem_offset = (char *)ptr - (char *)disk_cache;
   off_t offset;
   assert_backtrace (mem_offset < disk_cache_size);
-  pthread_mutex_lock (&disk_cache_lock);
   offset = (off_t) disk_cache_info[boffs_block (mem_offset)].block
     << log2_block_size;
   assert_backtrace (offset || mem_offset < block_size);
   offset += mem_offset % block_size;
-  pthread_mutex_unlock (&disk_cache_lock);
   ext2_debug ("(%p) = %lld", ptr, offset);
   return offset;
 }
@@ -675,12 +686,16 @@ global_block_modified (block_t block)
     return 1;
 }
 
-/* This records a modification to a non-file block.  */
+/* This records a modification to a non-file block.  PTR points
+   into a disk-cache slot the caller already holds a reference on,
+   so the slot base is pointer arithmetic alone: no block->slot
+   ihash round-trip (bptr_offs then bptr) is needed. */
 EXT2FS_EI void
 record_global_poke (void *ptr)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%p = %p)", ptr, block_ptr);
 #ifdef EXT2FS_DEBUG
@@ -690,12 +705,13 @@ record_global_poke (void *ptr)
   pokel_add (&global_pokel, block_ptr, block_size);
 }
 
-/* This syncs a modification to a non-file block.  */
+/* This syncs a modification to a non-file block. */
 EXT2FS_EI error_t
 sync_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%p -> %u)", ptr, block);
   global_block_modified (block);
@@ -704,12 +720,13 @@ sync_global_ptr (void *ptr, int wait)
 			  block_ptr - disk_cache, block_size, wait);
 }
 
-/* This drops data of non-file block.  */
+/* This drops data of non-file block. */
 EXT2FS_EI void
 flush_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   ext2_debug ("(%p -> %u)", ptr, block);
   _disk_cache_block_deref (block_ptr);
   pager_flush_some (diskfs_disk_pager,
@@ -722,7 +739,8 @@ EXT2FS_EI void
 record_indir_poke (struct node *node, void *ptr)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%llu, %p)", node->cache_id, ptr);
 #ifdef EXT2FS_DEBUG

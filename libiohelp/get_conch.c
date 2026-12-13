@@ -37,7 +37,9 @@ iohelp_get_conch (struct conch *c)
 	  /* fall through ... */
 	case USER_RELEASE_CONCH:
 	  pthread_spin_unlock (&user_sh->lock);
-	  pthread_cond_wait (&c->wait, c->lock);
+	  /* Hurd wait: a cancel returns EINTR instead of
+	     exiting with c->lock (the caller's node lock) held. */
+	  pthread_hurd_cond_wait_np (&c->wait, c->lock);
 	  /* Anything can have happened */
 	  goto again;
 	  

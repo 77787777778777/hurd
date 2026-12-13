@@ -206,6 +206,10 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int spec_dotdot;
   struct node *np = 0;
   ino_t retry_dotdot = 0;
+  /* One-shot guard: after one drop of DP->lock for the cached
+     lookup, accept a persistent entry instead of rescanning
+     forever under DP->lock. */
+  ino_t dance_inum = 0;
   vm_prot_t prot =
     (l_flags == LOOKUP) ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE);
   memory_object_t memobj;
@@ -320,11 +324,49 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	      np = dp;
 	      diskfs_nref (np);
 	    }
-	  else
+	  else if (dance_inum && inum == dance_inum)
 	    {
+	      /* Accept the entry already danced for.  Do not take the
+		 target lock under DP->lock: an opposite dance holds the
+		 target while awaiting DP->lock (ABBA).  Drop DP first. */
+	      pthread_mutex_unlock (&dp->lock);
 	      err = diskfs_cached_lookup (inum, &np);
 	      if (err)
+		{
+		  pthread_mutex_lock (&dp->lock);
+		  goto out;
+		}
+	      pthread_mutex_lock (&dp->lock);
+	      /* The entry may have moved while DP was unlocked.
+		 Check the node against this scan's answer (inum);
+		 if moved, disarm the guard so the rescan dances
+		 for the new entry, put the target, and rescan. */
+	      if (np != dp && np->cache_id != inum)
+		{
+		  diskfs_nput (np);
+		  np = NULL;
+		  dance_inum = 0;
+		  goto try_again;
+		}
+	    }
+	  else
+	    {
+	      /* Do not hold DP->lock while the cached lookup locks
+		 the target: rename takes source then target, so that
+		 pair deadlocks.  Drop DP and rescan to revalidate. */
+	      pthread_mutex_unlock (&dp->lock);
+	      err = diskfs_cached_lookup (inum, &np);
+	      /* Release the target before relocking DP: holding it
+		 across the wait deadlocks against an opposite lookup
+		 holding DP.  The rescan revalidates. */
+	      if (!err)
+		diskfs_nput (np);
+	      pthread_mutex_lock (&dp->lock);
+	      np = NULL;
+	      if (err)
 		goto out;
+	      dance_inum = inum;
+	      goto try_again;
 	    }
 	}
 
@@ -343,18 +385,58 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	  /* Check to see that we got the same answer as last time. */
 	  if (inum != retry_dotdot)
 	    {
-	      /* Drop what we *thought* was .. (but isn't any more) and
-		 try *again*. */
-	      diskfs_nput (np);
+	      /* Drop what we *thought* was .. and try again.  NP is
+		 NULL or reference-held but unlocked (both dances drop
+		 its lock before relocking DP).  Use nrele, never nput:
+		 nput would unlock a node held by someone else. */
+	      if (np)
+	        diskfs_nrele (np);
+	      np = NULL;
 	      pthread_mutex_unlock (&dp->lock);
 	      err = diskfs_cached_lookup (inum, &np);
+	      /* Keep the reference, drop the target lock before
+		 relocking DP (no wait holds the target).  Acceptance
+		 below retakes it only after the rescan confirms. */
+	      if (!err)
+		{
+		  diskfs_nref (np);
+		  diskfs_nput (np);
+		}
 	      pthread_mutex_lock (&dp->lock);
 	      if (err)
 		goto out;
 	      retry_dotdot = inum;
 	      goto try_again;
 	    }
-	  /* Otherwise, we got it fine and np is already set properly. */
+	  /* Entry confirmed.  The dance kept the reference but
+	     dropped the lock; retake it below.  The first-dance
+	     branch (np == NULL) fetches the locked node fresh. */
+	  else if (np)
+	    {
+	      /* Retake the target lock without holding DP across
+		 the wait (ABBA).  If the node is no longer this
+		 scan's entry, put it and rescan. */
+	      pthread_mutex_unlock (&dp->lock);
+	      pthread_mutex_lock (&np->lock);
+	      pthread_mutex_lock (&dp->lock);
+	      if (np != dp && np->cache_id != inum)
+		{
+		  diskfs_nput (np);
+		  np = NULL;
+		  goto try_again;
+		}
+	    }
+	  else
+	    {
+	      pthread_mutex_unlock (&dp->lock);
+	      err = diskfs_cached_lookup (inum, &np);
+	      if (err)
+		{
+		  pthread_mutex_lock (&dp->lock);
+		  goto out;
+		}
+	      pthread_mutex_lock (&dp->lock);
+	    }
 	}
       else if (!spec_dotdot)
 	{
@@ -363,7 +445,10 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	     right.  */
 	  pthread_mutex_unlock (&dp->lock);
 	  err = diskfs_cached_lookup (inum, &np);
+	  if (!err)
+	    diskfs_nput (np);
 	  pthread_mutex_lock (&dp->lock);
+	  np = NULL;
 	  if (err)
 	    goto out;
 	  retry_dotdot = inum;

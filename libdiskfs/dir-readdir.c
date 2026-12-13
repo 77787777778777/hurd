@@ -68,7 +68,10 @@ diskfs_S_dir_readdir (struct protid *cred,
     }
 
   err = diskfs_get_directs (np, entry, nentries, data, datacnt, bufsiz, amt);
-  *data_dealloc = 1;		/* XXX */
+  /* Only a successful fill owns the reply buffer: on error
+     MiG must not deallocate (and the client must not read)
+     a partially filled or unfilled buffer.  */
+  *data_dealloc = !err;		/* XXX */
   pthread_mutex_unlock (&np->lock);
   diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
   return err;

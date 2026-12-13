@@ -193,7 +193,9 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
     {
       if (! S_ISDIR(tnp->dn_stat.st_mode))
 	err = ENOTDIR;
-      else if (!diskfs_dirempty (tnp, tocred))
+      /* As in dir_rmdir: dirempty faults fail safe to
+	 non-empty instead of crashing the rename.  */
+      else if (!diskfs_dirempty_catch (tnp, tocred))
 	err = ENOTEMPTY;
     }
 

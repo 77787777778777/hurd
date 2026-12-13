@@ -1122,7 +1122,9 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 }
 
 /* Tell if DP is an empty directory (has only "." and ".." entries).
-   This routine must be called from inside a catch_exception ().  */
+   Callers catch faults on the filemap walk (the disk-image
+   catch does not cover it); a torn entry fails safe to
+   non-empty instead of spinning on a zero rec_len.  */
 int
 diskfs_dirempty (struct node *dp, struct protid *cred)
 {
@@ -1139,7 +1141,10 @@ diskfs_dirempty (struct node *dp, struct protid *cred)
   err = vm_map (mach_task_self (), &buf, dp->dn_stat.st_size, 0,
 		1, memobj, 0, 0, VM_PROT_READ, VM_PROT_READ, 0);
   mach_port_deallocate (mach_task_self (), memobj);
-  assert_backtrace (!err);
+  if (err)
+    /* No mapping to walk: fail safe to non-empty
+       rather than dereferencing a null buffer.  */
+    return 0;
 
   diskfs_set_node_atime (dp);
 
@@ -1148,6 +1153,17 @@ diskfs_dirempty (struct node *dp, struct protid *cred)
        curoff += le16toh (entry->rec_len))
     {
       entry = (struct ext2_dir_entry_2 *) curoff;
+
+      /* Validate against the containing block, as the scan
+         does: a zero or oversized rec_len would spin here
+         on the node lock or walk out of the mapping.  A
+         torn block is not empty.  */
+      if (!dir_entry_valid (curoff,
+			    buf + (curoff - buf) / DIRBLKSIZ * DIRBLKSIZ))
+	{
+	  hit = 1;
+	  break;
+	}
 
       if (le32toh (entry->inode) != 0
 	  && (entry->name_len > 2
@@ -1172,8 +1188,16 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
 {
   if (ds->type != LOOKUP)
     {
-      assert_backtrace (ds->mapbuf);
-      dirstat_unmap (ds);
+      /* A fault mid-scan can leave ds in CREATE state (room
+	 found) with no mapping saved in it yet, because hard
+	 saves the mapping only on its normal tail.  There is
+	 nothing to unmap then: just reset to the ignored
+	 state.  The scan's own mapping leaks on such a fault,
+	 as with dirempty, which is preferable to aborting.  */
+      if (ds->mapbuf)
+	dirstat_unmap (ds);
+      else
+	ds->type = LOOKUP;
     }
   return 0;
 }
@@ -1319,11 +1343,17 @@ diskfs_get_directs (struct node *dp,
   else
     allocsize = round_page (bufsiz);
 
+  /* Set when this call allocated the reply buffer; the
+     fail label unmaps it (the caller does not claim it).
+     Volatile: the label is also reached on error returns
+     from below, so the store must not be optimized away.  */
+  volatile int ouralloc = 0;
   if (allocsize > *datacnt)
     {
       *data = mmap (0, allocsize, PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
       if (*data == MAP_FAILED)
 	return errno;
+      ouralloc = 1;
     }
 
   /* Set bufp appropriately */
@@ -1337,7 +1367,7 @@ diskfs_get_directs (struct node *dp,
 	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
 				  0, 0, &checklen);
 	  if (err)
-	    return err;
+	    goto fail;
 	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	}
@@ -1362,7 +1392,7 @@ diskfs_get_directs (struct node *dp,
 	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
 				  0, 0, &checklen);
 	  if (err)
-	    return err;
+	    goto fail;
 	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	  bufp = buf;
@@ -1433,7 +1463,8 @@ diskfs_get_directs (struct node *dp,
 			" offset: %zd",
 			dp->cache_id,
 			blkno * DIRBLKSIZ + bufp - buf);
-	  return EIO;
+	  err = EIO;
+	  goto fail;
 	}
 
       bufp += le16toh (entryp->rec_len);
@@ -1448,7 +1479,8 @@ diskfs_get_directs (struct node *dp,
 			" offset: %zd",
 			dp->cache_id,
 	      blkno * DIRBLKSIZ + bufp - buf - le16toh (entryp->rec_len));
-	  return EIO;
+	  err = EIO;
+	  goto fail;
 	}
     }
 
@@ -1465,4 +1497,9 @@ diskfs_get_directs (struct node *dp,
   *datacnt = datap - *data;
   *amt = i;
   return 0;
+
+ fail:
+  if (ouralloc)
+    munmap (*data, allocsize);
+  return err;
 }

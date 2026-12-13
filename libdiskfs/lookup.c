@@ -20,6 +20,9 @@
 
 #include <libdiskfs/diskfs.h>
 #include <string.h>
+#include <errno.h>
+#include <hurd/sigpreempt.h>
+#include <signal.h>
 
 /* Check that NAME can safely identify one directory entry.  Hurd clients may
    preserve trailing slashes in the final component, so ignore those here.
@@ -207,15 +210,15 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 	  && (l_flags & ~SPEC_DOTDOT) == LOOKUP)
 	{
 	  /* .. lookup contract: consume DP (unlock, drop ref)
-	     and return the parent locked.  Keeping DP locked
-	     leaks locks up the checkpath chain.  A self-parent
-	     is corrupt; consume DP and fail with EAGAIN. */
+	     only on success and return the parent locked.
+	     checkpath drops DP itself on error, exactly as a
+	     hard error return leaves it, so a self-parent (a
+	     corrupt cached .. naming DP itself) must fail with
+	     DP still locked and referenced, not consumed.  */
 	  if (cached == dp)
 	    {
 	      if (np)
 		*np = 0;
-	      pthread_mutex_unlock (&dp->lock);
-	      diskfs_nrele (dp);
 	      if (ds)
 		diskfs_null_dirstat (ds);
 	      return EAGAIN;
@@ -245,7 +248,57 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
     }
   else
     {
-      err = diskfs_lookup_hard (dp, name, l_flags , np, ds, cred);
+      /* The hard scan dereferences a fresh filemap of the
+	 directory with no preemptor of its own: a fault there
+	 (mapping torn down or pagein failure under churn)
+	 must fail the lookup with EIO, not kill the
+	 translator under the node lock.  On a caught fault,
+	 drop the dirstat outside the catching code: hard
+	 exits that already unmapped reset it themselves, and
+	 drop ignores a reset dirstat, but a fault before that
+	 leaves the scan's mapping saved in ds, which drop
+	 unmaps.  herr is seeded (see direnter) so a
+	 hurd_catch_signal that returns operate's result
+	 cannot turn a real hard error into EIO.  */
+      error_t herr = EIO;
+      int caught = 0;
+      int completed = 0;
+      error_t operate (struct hurd_signal_preemptor *pe)
+	{
+	  (void) pe;
+	  herr = diskfs_lookup_hard (dp, name, l_flags, np, ds, cred);
+	  completed = 1;
+	  return herr;
+	}
+      sigset_t mask;
+      sigemptyset (&mask);
+      sigaddset (&mask, SIGSEGV);
+      sigaddset (&mask, SIGBUS);
+      err = hurd_catch_signal (mask, 0, ~0UL, &operate, SIG_ERR);
+      /* err alone cannot tell a fault from a hard error:
+	 under catch semantics it is the fault's code, under
+	 operate semantics it is herr itself.  completed can:
+	 it is set only when hard returned, so !completed with
+	 err set is a caught fault (herr still at its seed). */
+      if (!completed && err)
+	caught = 1;
+      if (caught)
+	{
+	  if (ds)
+	    diskfs_drop_dirstat (dp, ds);
+	  /* Leave DP locked and referenced, exactly as a hard
+	     error return does: checkpath drops it on error and
+	     only a successful SPEC_DOTDOT|LOOKUP consumes it.
+	     *NP is cleared: hard zeroed it on entry, but a
+	     fault mid-dance can leave it unset yet with the
+	     local node reference held, which the caller cannot
+	     see to release; that leak, like the mapping leak
+	     above, is preferable to dying.  */
+	  if (np)
+	    *np = 0;
+	  return EIO;
+	}
+      err = herr;
       if (err && err != ENOENT)
 	return err;
 

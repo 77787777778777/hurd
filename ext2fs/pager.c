@@ -93,6 +93,7 @@ do { pthread_spin_lock (&ext2s_pager_stats.lock);			      \
 
 static void
 disk_cache_info_free_push (struct disk_cache_info *p);
+static void disk_cache_info_deferred_promote (void);
 
 #define FREE_PAGE_BUFS 24
 
@@ -749,6 +750,8 @@ disk_pager_notify_evict (vm_offset_t page)
   if (disk_cache_info[index].ref_count == 0 &&
       !(disk_cache_info[index].flags & DC_DONT_REUSE))
     disk_cache_info_free_push (&disk_cache_info[index]);
+  /* A deferred slot may just have become reusable. */
+  disk_cache_info_deferred_promote ();
   pthread_mutex_unlock (&disk_cache_lock);
 }
 
@@ -1122,18 +1125,35 @@ pthread_mutex_t disk_cache_lock;
 /* Fired when a re-association is done.  */
 pthread_cond_t disk_cache_reassociation;
 
-/* Linked list of potentially unused blocks. */
+/* Linked lists of potentially unused blocks: the reusable stack,
+   and a deferred list for entries pop found temporarily unusable
+   (still incore or still referenced).  Deferred entries return to
+   the reusable stack when their last reference drops or their page
+   is evicted; without the deferred list pop discarded them for
+   good, leaking slots out of the cache until it starved. */
 static struct disk_cache_info *disk_cache_info_free;
+static struct disk_cache_info *disk_cache_info_deferred;
+static int disk_cache_deferred_dirty;
 static pthread_mutex_t disk_cache_info_free_lock;
 
 /* Get a reusable entry.  Must be called with disk_cache_lock
-   held.  */
+   held, which also serializes the flags/ref_count checks below
+   against deref and evict updates.
+
+   Entries that turn out to be temporarily unusable (still incore:
+   the kernel has not evicted the page yet, so the slot cannot be
+   re-associated; or still referenced) are moved to the deferred
+   list instead of being dropped, and come back when the condition
+   clears (see disk_cache_info_deferred_promote).  DC_FIXED entries
+   never legitimately reach the free list (push filters them), so
+   one appearing here is returned to the deferred list as well; it
+   simply never promotes. */
 static struct disk_cache_info *
 disk_cache_info_free_pop (void)
 {
   struct disk_cache_info *p;
 
-  do
+  for (;;)
     {
       pthread_mutex_lock (&disk_cache_info_free_lock);
       p = disk_cache_info_free;
@@ -1143,16 +1163,108 @@ disk_cache_info_free_pop (void)
 	  p->next = NULL;
 	}
       pthread_mutex_unlock (&disk_cache_info_free_lock);
+
+      if (!p)
+	return NULL;
+
+      if (!(p->flags & DC_DONT_REUSE) && p->ref_count == 0)
+	return p;
+
+      /* Temporarily unusable: park it, do not lose it. */
+      pthread_mutex_lock (&disk_cache_info_free_lock);
+      p->next = disk_cache_info_deferred;
+      disk_cache_info_deferred = p;
+      p->flags |= DC_DEFERRED;
+      disk_cache_deferred_dirty = 1;
+      pthread_mutex_unlock (&disk_cache_info_free_lock);
     }
-  while (p && (p->flags & DC_DONT_REUSE || p->ref_count > 0));
-  return p;
 }
 
-/* Add P to the list of potentially re-usable entries.  */
+/* Sweep deferred entries that have become reusable onto the free
+   stack.  Called with disk_cache_lock held (from deref and evict).
+
+   The dirty flag makes the common path O(1): deref/evict already
+   unlink+push the slot they touched (disk_cache_info_free_push), so
+   this only has to handle entries that became reusable without a
+   deref/evict of their own slot -- parked (and flagged dirty) by
+   pop while they were, say, in core, then evicted or unreferenced
+   through some other path.  With no park since the last sweep,
+   nothing new can have become reusable, so skip the walk entirely;
+   without the gate every deref would pay an O(deferred) scan for as
+   long as pinned slots sit parked, which is exactly the churn case
+   parking exists for.  Promoted entries clear DC_DEFERRED. */
+static void
+disk_cache_info_deferred_promote (void)
+{
+  pthread_mutex_lock (&disk_cache_info_free_lock);
+  if (!disk_cache_deferred_dirty)
+    {
+      pthread_mutex_unlock (&disk_cache_info_free_lock);
+      return;
+    }
+  struct disk_cache_info **link = &disk_cache_info_deferred;
+  while (*link)
+    {
+      struct disk_cache_info *p = *link;
+      if (!(p->flags & DC_DONT_REUSE) && p->ref_count == 0)
+	{
+	  *link = p->next;
+	  p->flags &= ~DC_DEFERRED;
+	  p->next = disk_cache_info_free;
+	  disk_cache_info_free = p;
+	}
+      else
+	link = &p->next;
+    }
+  disk_cache_deferred_dirty = 0;
+  pthread_mutex_unlock (&disk_cache_info_free_lock);
+}
+
+/* Unlink P from the deferred list.  Called with
+   disk_cache_info_free_lock held and P flagged DC_DEFERRED.  A slot
+   must be on at most one list: deref/evict push a slot whose last
+   reference just dropped, but the same slot may still sit on the
+   deferred list (pop parked it while it was pinned).  Pushing it
+   without unlinking first would put it on both lists, and promote
+   would then follow a stale deferred link into a slot already
+   re-associated. */
+static void
+disk_cache_info_deferred_remove (struct disk_cache_info *p)
+{
+  struct disk_cache_info **link = &disk_cache_info_deferred;
+  while (*link)
+    {
+      if (*link == p)
+	{
+	  *link = p->next;
+	  p->flags &= ~DC_DEFERRED;
+	  /* The remover owns the entry now: clear its link so the
+	     caller's free_push guard (!next) does not mistake the
+	     stale deferred successor for membership and skip the
+	     push, leaking the slot off both lists. */
+	  p->next = NULL;
+	  return;
+	}
+      link = &(*link)->next;
+    }
+  /* Flagged deferred but not found: membership is maintained under
+     the same lock, so this is a bookkeeping bug, not a race. */
+  assert_backtrace (0);
+}
+
+/* Add P to the list of potentially re-usable entries.  If P is on
+   the deferred list it is unlinked first (which clears its link),
+   then pushed unless already on the free list (next non-NULL).
+   Callers hold disk_cache_lock, and next is only written under
+   disk_cache_info_free_lock, so the test is stable.  The DC_DEFERRED
+   bit keeps the common case (P was never parked) from walking the
+   deferred list on every push. */
 static void
 disk_cache_info_free_push (struct disk_cache_info *p)
 {
   pthread_mutex_lock (&disk_cache_info_free_lock);
+  if (p->flags & DC_DEFERRED)
+    disk_cache_info_deferred_remove (p);
   if (! p->next)
     {
       p->next = disk_cache_info_free;
@@ -1527,6 +1639,8 @@ _disk_cache_block_deref (void *ptr)
   if (disk_cache_info[index].ref_count == 0 &&
       !(disk_cache_info[index].flags & DC_DONT_REUSE))
     disk_cache_info_free_push (&disk_cache_info[index]);
+  /* A deferred slot may just have become reusable. */
+  disk_cache_info_deferred_promote ();
   pthread_mutex_unlock (&disk_cache_lock);
 }
 

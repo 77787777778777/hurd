@@ -212,7 +212,18 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
 		 dead clients are still covered by the notification
 		 machinery, and interrupt_operation still records via
 		 _ports_record_interruption. */
-	      status = demuxer (inp, outheadp);
+	      /* Serve with cancellation disabled: handlers hold
+		 locks across waits, so exiting inside strands
+		 them.  hurd_thread_cancel still aborts an
+		 in-flight RPC to EINTR; only a flag surviving
+		 the handler defers to the next receive. */
+	      {
+		int cancel_state;
+		pthread_setcancelstate (PTHREAD_CANCEL_DISABLE,
+					&cancel_state);
+		status = demuxer (inp, outheadp);
+		pthread_setcancelstate (cancel_state, NULL);
+	      }
 	      ports_end_rpc (pi, &link);
 	    }
 	  ports_port_deref (pi);

@@ -44,7 +44,10 @@
 
   At least one worker thread is necessary.
 */
-#define WORKER_COUNT 10
+/* Workers block in lock_request waits on busy pages whose
+   faults need a worker to supply them, so a small pool
+   self-exhausts.  Keep reserves circulating data_requests. */
+#define WORKER_COUNT 48
 
 /* An request contains the message received from the port set.  */
 struct request
@@ -179,6 +182,9 @@ worker_func (void *arg)
       int i;
       mach_msg_return_t mr;
 
+      /* Re-enable cancellation between requests (see got_one).  */
+      pthread_setcancelstate (PTHREAD_CANCEL_ENABLE, NULL);
+
       /* Free previous message.  */
       free (r);
 
@@ -201,7 +207,10 @@ worker_func (void *arg)
 	  requests->asleep += 1;
 	  if (requests->asleep == WORKER_COUNT)
 	    pthread_cond_broadcast (&requests->inhibit_wakeup);
-	  pthread_cond_wait (&requests->wakeup, &requests->lock);
+	  /* Hurd wait: a cancel returns EINTR with the lock
+	     held instead of exiting and stranding it. */
+	  pthread_hurd_cond_wait_np (&requests->wakeup,
+				     &requests->lock);
 	  requests->asleep -= 1;
 	}
 
@@ -221,6 +230,12 @@ worker_func (void *arg)
 
     got_one:
       pthread_mutex_unlock (&requests->lock);
+
+      /* Serve with cancellation disabled: handlers hold
+	 pager locks across waits, so exiting inside would
+	 strand them.  A pending cancel defers to the wait
+	 between requests; the top of the loop re-enables. */
+      pthread_setcancelstate (PTHREAD_CANCEL_DISABLE, NULL);
 
       mig_reply_setup (request_inp (r), (mach_msg_header_t *) &reply_msg);
 

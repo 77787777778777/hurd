@@ -203,6 +203,33 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
     }
   else if (cached)
     {
+      if ((l_flags & SPEC_DOTDOT)
+	  && (l_flags & ~SPEC_DOTDOT) == LOOKUP)
+	{
+	  /* .. lookup contract: consume DP (unlock, drop ref)
+	     and return the parent locked.  Keeping DP locked
+	     leaks locks up the checkpath chain.  A self-parent
+	     is corrupt; consume DP and fail with EAGAIN. */
+	  if (cached == dp)
+	    {
+	      if (np)
+		*np = 0;
+	      pthread_mutex_unlock (&dp->lock);
+	      diskfs_nrele (dp);
+	      if (ds)
+		diskfs_null_dirstat (ds);
+	      return EAGAIN;
+	    }
+	  if (np)
+	    *np = cached;
+	  else
+	    diskfs_nput (cached);
+	  pthread_mutex_unlock (&dp->lock);
+	  diskfs_nrele (dp);
+	  if (ds)
+	    diskfs_null_dirstat (ds);
+	  return 0;
+	}
       if (np)
 	*np = cached;	/* Return what we found.  */
       else
@@ -212,26 +239,6 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 	  diskfs_nrele (cached);
 	else
 	  diskfs_nput (cached);
-
-      /* SPEC_DOTDOT|LOOKUP consumes DP (unlock + drop its reference)
-	 on the hard path; the cache path must do the same.  Leaving DP
-	 locked makes checkpath leak every ancestor lock, and
-	 diskfs_rename_dir then deadlocks re-locking FDP/TDP.  The
-	 cached parent is already locked by diskfs_cached_lookup.
-	 diskfs_nrele never unlocks, so unlock first, exactly as the
-	 hard path does.  A cached ".." naming DP itself (cached == dp)
-	 is a self-parent, impossible on a healthy tree: checkpath
-	 consumes DP into its next step, so returning DP untouched
-	 would spin on it forever and never reach the root test.  The
-	 hard path fails the same way, so fail loudly here instead of
-	 hanging; the corrupt entry is left for fsck. */
-      if ((l_flags & ~SPEC_DOTDOT) == LOOKUP
-	  && (l_flags & SPEC_DOTDOT))
-	{
-	  assert_backtrace (cached != dp);
-	  pthread_mutex_unlock (&dp->lock);
-	  diskfs_nrele (dp);
-	}
 
       if (ds)
 	diskfs_null_dirstat (ds);

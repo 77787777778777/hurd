@@ -41,7 +41,18 @@ struct port_bucket *file_pager_bucket;
    worker threads can be inhibited and resumed.  */
 struct pager_requests *file_pager_requests;
 
-pthread_spinlock_t node_to_page_lock = PTHREAD_SPINLOCK_INITIALIZER;
+/* Guards disknode->pager publication.  A mutex, not a spinlock:
+   diskfs_get_filemap creates the pager (allocation, port creation)
+   under it on first mapping, so holders can block; spinners would
+   burn a CPU meanwhile.  All other sites are ref-and-release.
+
+   Lock order: node_to_page_lock -> libports _ports_lock.  Both
+   nesting sites go this way (create in diskfs_get_filemap,
+   deref_weak in pager_dropweak, which can complete a deallocate);
+   no path takes _ports_lock then node_to_page_lock.  Keep it that
+   way: with both sides blocking mutexes, an inversion deadlocks
+   where the old spinlock merely livelocked. */
+pthread_mutex_t node_to_page_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int disk_cache_initialized;
 
@@ -980,11 +991,11 @@ diskfs_file_update_error (struct node *node, int wait)
      intercepted and copied, after every edit.  */
   if (!ext2_journal || !S_ISDIR (node->dn_stat.st_mode))
     {
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (node)->pager;
       if (pager)
 	ports_port_ref (pager);
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
 
       if (pager)
 	{
@@ -1034,11 +1045,11 @@ flush_node_pager (struct node *node)
   struct pager *pager;
   struct disknode *dn = diskfs_node_disknode (node);
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -1075,10 +1086,10 @@ pager_clear_user_data (struct user_pager_info *upi)
     {
       struct pager *pager;
 
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (upi->node)->pager;
       assert_backtrace (!pager || pager_get_upi (pager) != upi);
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
 
       /* Dropping the last reference can write the node back, which starts
 	 a journal transaction on this pager thread.  */
@@ -1098,14 +1109,14 @@ pager_dropweak (struct user_pager_info *upi)
     {
       struct pager *pager;
 
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (upi->node)->pager;
       if (pager && pager_get_upi (pager) == upi)
 	{
 	  diskfs_node_disknode (upi->node)->pager = NULL;
 	  ports_port_deref_weak (pager);
 	}
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
     }
 }
 
@@ -1733,7 +1744,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
 	  || S_ISREG (node->dn_stat.st_mode)
 	  || (S_ISLNK (node->dn_stat.st_mode)));
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
 
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
@@ -1748,7 +1759,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
                                   MAY_CACHE, MEMORY_OBJECT_COPY_DELAY, 0);
       if (pager == NULL)
         {
-          pthread_spin_unlock (&node_to_page_lock);
+          pthread_mutex_unlock (&node_to_page_lock);
           return MACH_PORT_NULL;
         }
 
@@ -1763,7 +1774,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
       ports_port_ref_weak (pager);
     }
 
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (prot & VM_PROT_WRITE)
     right = ports_get_send_right (pager);
@@ -1784,11 +1795,11 @@ drop_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     {
@@ -1813,11 +1824,11 @@ allow_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     pager_change_attributes (pager, 1, MEMORY_OBJECT_COPY_DELAY, 0);

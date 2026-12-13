@@ -490,7 +490,7 @@ extern unsigned long groups_count;	/* Number of groups in the fs */
 
 /* ---------------------------------------------------------------- */
 
-extern pthread_spinlock_t node_to_page_lock;
+extern pthread_mutex_t node_to_page_lock;
 
 extern pthread_spinlock_t generation_lock;
 extern unsigned long next_generation;

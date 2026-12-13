@@ -261,11 +261,11 @@ force_delayed_copies (struct node *node, off_t length)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -291,11 +291,11 @@ enable_delayed_copies (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {

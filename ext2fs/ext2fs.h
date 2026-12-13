@@ -249,6 +249,10 @@ extern int disk_cache_blocks;
 #define DC_UNTOUCHED	0x02	/* Not touched by disk_pager_read_paged
 				   or disk_cache_block_ref.  */
 #define DC_FIXED	0x04	/* Must not be re-associated.  */
+#define DC_DEFERRED	0x08	/* On the deferred (parked) list.
+				   Membership bit: list presence is
+				   otherwise only testable by walking
+				   the list after the list link. */
 
 /* Flags that forbid re-association of page.  DC_UNTOUCHED is included
    because this flag is used only when page is already to be

@@ -34,6 +34,7 @@ _pager_lock_object (struct pager *p,
   struct lock_request *lr = 0;
   unsigned my_generation = 0;
   memory_object_control_t control;	/* snapshot, taken locked below */
+  kern_return_t kr;
 
   pthread_mutex_lock (&p->interlock);
   if (p->pager_state != NORMAL)
@@ -88,10 +89,25 @@ _pager_lock_object (struct pager *p,
   control = p->memobjcntl;
 
   pthread_mutex_unlock (&p->interlock);
-  memory_object_lock_request (control, offset, size, should_return,
-			      should_flush, lock_value, 
-			      sync ? p->port.port_right : MACH_PORT_NULL);
+  kr = memory_object_lock_request (control, offset, size,
+				   should_return, should_flush,
+				   lock_value,
+				   sync ? p->port.port_right
+				   : MACH_PORT_NULL);
   pthread_mutex_lock (&p->interlock);
+  /* A failed RPC sends no completion; undo our registration.
+     Guard on the snapshot control as well as the generations:
+     a takeover that already released our entry's ref and a
+     successor that restamped the entry back to current would
+     otherwise let this decrement steal the successor's
+     pending count, waking its waiters early. */
+  if (sync && kr && control == p->memobjcntl
+      && lr->generation == my_generation
+      && p->incarnation == my_generation && lr->locks_pending > 0)
+    {
+      if (--lr->locks_pending <= 0 && lr->pending_writes <= 0)
+	pthread_cond_broadcast (&p->wakeup);
+    }
   
   error_t err = 0;
 
@@ -111,7 +127,7 @@ _pager_lock_object (struct pager *p,
 	     && p->incarnation == my_generation
 	     && (lr->locks_pending > 0 || lr->pending_writes > 0))
 	pthread_cond_wait (&p->wakeup, &p->interlock);
-      if (p->incarnation != my_generation)
+      if (kr || p->incarnation != my_generation)
 	err = EIO;
       else
 	{

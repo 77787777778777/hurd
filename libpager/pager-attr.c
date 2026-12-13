@@ -31,6 +31,7 @@ pager_change_attributes (struct pager *p,
   struct attribute_request *ar = 0;
   unsigned my_generation = 0;
   memory_object_control_t control;
+  kern_return_t kr;
 
   pthread_mutex_lock (&p->interlock);
 
@@ -95,12 +96,27 @@ pager_change_attributes (struct pager *p,
     }      
 
   pthread_mutex_unlock (&p->interlock);
-  memory_object_change_attributes (control, may_cache, copy_strategy,
-				   wait ? p->port.port_right : MACH_PORT_NULL);
-  
+  kr = memory_object_change_attributes (control, may_cache,
+					copy_strategy,
+					wait ? p->port.port_right
+					: MACH_PORT_NULL);
+
   if (wait)
     {
       pthread_mutex_lock (&p->interlock);
+
+      /* A failed RPC sends no completion; undo our registration.
+	 Guard on the snapshot control as well as the generation:
+	 a takeover that released our entry's ref and a successor
+	 that restamped the entry back to current would otherwise
+	 let this decrement steal the successor's pending count. */
+      if (kr && control == p->memobjcntl
+	  && ar->generation == my_generation
+	  && p->incarnation == my_generation && ar->attrs_pending > 0)
+	{
+	  if (!--ar->attrs_pending)
+	    pthread_cond_broadcast (&p->wakeup);
+	}
 
       /* A free or shutdown bumps the generation and broadcasts. */
       while (ar->generation == my_generation

@@ -29,7 +29,9 @@ pager_change_attributes (struct pager *p,
 			 int wait)
 {
   struct attribute_request *ar = 0;
-  
+  unsigned my_generation = 0;
+  memory_object_control_t control;
+
   pthread_mutex_lock (&p->interlock);
 
   /* If there's nothing to do we might be able to return.  However,
@@ -52,12 +54,25 @@ pager_change_attributes (struct pager *p,
       return;
     }
 
+  /* Snapshot the control under interlock so a takeover cannot
+     redirect the unlocked RPC below to the successor.  The
+     counted stored ref keeps the name valid for the call; if the
+     kernel object is already dead the RPC simply fails.  */
+  control = p->memobjcntl;
+
   if (wait)
     {
+      my_generation = p->incarnation;
       for (ar = p->attribute_requests; ar; ar = ar->next)
 	if (ar->may_cache == may_cache 
 	    && ar->copy_strategy == copy_strategy)
 	  {
+	    if (ar->generation != my_generation)
+	      {
+		/* Reused dead entry: restamp so our completion
+		   matches; dead waiters exit on their check.  */
+		ar->generation = my_generation;
+	      }
 	    ar->attrs_pending++;
 	    ar->threads_waiting++;
 	    break;
@@ -68,6 +83,7 @@ pager_change_attributes (struct pager *p,
 	  assert_backtrace (ar);
 	  ar->may_cache = may_cache;
 	  ar->copy_strategy = copy_strategy;
+	  ar->generation = my_generation;
 	  ar->attrs_pending = 1;
 	  ar->threads_waiting = 1;
 	  ar->next = p->attribute_requests;
@@ -79,14 +95,17 @@ pager_change_attributes (struct pager *p,
     }      
 
   pthread_mutex_unlock (&p->interlock);
-  memory_object_change_attributes (p->memobjcntl, may_cache, copy_strategy,
+  memory_object_change_attributes (control, may_cache, copy_strategy,
 				   wait ? p->port.port_right : MACH_PORT_NULL);
   
   if (wait)
     {
       pthread_mutex_lock (&p->interlock);
 
-      while (ar->attrs_pending)
+      /* Wait only while our generation is current and work is
+	 pending: a free bumps the generation, zeroes the counter
+	 and broadcasts, so a dead incarnation exits promptly.  */
+      while (ar->generation == my_generation && ar->attrs_pending)
 	pthread_cond_wait (&p->wakeup, &p->interlock);
 
       if (! --ar->threads_waiting)

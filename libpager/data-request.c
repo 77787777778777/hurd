@@ -114,7 +114,8 @@ _pager_S_memory_object_data_request (struct pager *p,
   if (err)
     goto error_read;
 
-  memory_object_data_supply (p->memobjcntl, offset, page, length, 1,
+  /* Validated control, not a fresh memobjcntl read.  */
+  memory_object_data_supply (control, offset, page, length, 1,
 			     write_lock ? VM_PROT_WRITE : VM_PROT_NONE,
 			     p->notify_on_evict ? 1 : 0,
 			     MACH_PORT_NULL);
@@ -131,7 +132,7 @@ _pager_S_memory_object_data_request (struct pager *p,
   pthread_mutex_lock (&p->interlock);
   _pager_mark_object_error (p, offset, length, EIO);
   pthread_mutex_unlock (&p->interlock);
-  memory_object_data_error (p->memobjcntl, offset, length, EIO);
+  memory_object_data_error (control, offset, length, EIO);
  allow_term_out:
   pthread_mutex_lock (&p->interlock);
   _pager_allow_termination (p);

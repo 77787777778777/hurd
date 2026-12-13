@@ -20,6 +20,14 @@
 #include "memory_object_S.h"
 #include <stdio.h>
 
+/* The demuxer worker destroys every request message after its
+   handler returns (see demuxer.c).  For memory_object_copy that
+   destroy releases the MOVE_RECEIVE new_memory_object port: a
+   server overriding this weak stub gets the new port only for the
+   duration of the call and must not retain it (or the MAKE_SEND
+   obj_ctl copy) past return.  Retaining either would need counted
+   references taken here, as the init handler does for the stored
+   pair.  No in-tree server overrides this stub.  */
 kern_return_t __attribute__((weak))
 _pager_S_memory_object_copy (struct pager *p,
 			   memory_object_control_t obj_ctl,

@@ -102,6 +102,10 @@ struct attribute_request
   memory_object_copy_strategy_t copy_strategy;
   int threads_waiting;
   int attrs_pending;
+  /* Generation of the last registration (as in lock_request):
+     change_completed has no control port to match on, so stale
+     completions are recognized by generation mismatch.  */
+  unsigned generation;
 };
 
 enum page_errors

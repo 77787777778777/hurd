@@ -640,8 +640,21 @@ void diskfs_write_disknode (struct node *np, int wait);
 /* The user must define this function.  Sync the file contents and all
    associated meta data of file NP to disk (generally this will involve
    calling diskfs_node_update for much of the metadata).  If WAIT is true,
-   then return only after the physical media has been completely updated.  */
+   then return only after the physical media has been completely updated.
+   The return type stays void for ABI compatibility with existing
+   filesystems: a filesystem that can report writeback failures
+   defines diskfs_file_update_error instead (below), and this
+   function remains its compatibility shim ignoring the error. */
 void diskfs_file_update (struct node *np, int wait);
+
+/* Error-returning form of diskfs_file_update, for filesystems that
+   capture pager/pokel sync errors.  The library provides a weak
+   default that calls diskfs_file_update and returns 0, so
+   filesystems defining only the void form keep linking and keep
+   their old (error-discarding) behavior; filesystems defining
+   this strong form get their writeback errors propagated to
+   sync callers.  Returns the first writeback error, or 0. */
+error_t diskfs_file_update_error (struct node *np, int wait);
 
 /* The user must define this function unless she wants to use the node
    cache.  See the section `Node cache' below.  For each active node, call

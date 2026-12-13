@@ -38,16 +38,17 @@ diskfs_S_file_sync (struct protid *cred,
      can update the node, which writes the inode.  Take the handle before
      the node lock so that start never waits while holding it.  It is
      released before the writeback below; see the comment there.  */
+  error_t err;
   diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
   pthread_mutex_lock (&np->lock);
   iohelp_get_conch (&np->conch);
   pthread_mutex_unlock (&np->lock);
   diskfs_journal_stop_transaction (txn);
-  diskfs_file_update (np, wait);
+  err = diskfs_file_update_error (np, wait);
 
   if (wait)
     {
-      /* With a journal, diskfs_file_update leaves the metadata to it.
+      /* With a journal, the writeback above leaves metadata to it.
 	 Commit everything so far and wait for it, as jbd2's
 	 jbd2_complete_transaction does for ext4's fsync, so that the file
 	 survives a crash once this returns.  The metadata need not be in
@@ -56,8 +57,13 @@ diskfs_S_file_sync (struct protid *cred,
 	 holding it there would stall every other start for as long as a
 	 commit of the transaction waits for it.  Without a journal it is
 	 NULL, and committing it does nothing.  */
+      error_t cerr;
+
       txn = diskfs_journal_start_transaction ();
-      return diskfs_journal_commit_transaction (txn);
+      cerr = diskfs_journal_commit_transaction (txn);
+      /* Prefer the writeback failure: data may not have
+	 reached disk even when metadata committed cleanly. */
+      return err ? err : cerr;
     }
-  return 0;
+  return err;
 }

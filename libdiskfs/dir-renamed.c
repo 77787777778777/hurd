@@ -115,6 +115,9 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
 		   struct protid *fromcred, struct protid *tocred, int excl)
 {
   error_t err;
+  /* Deferred writeback failures: checked at out: only, so a
+     sync failure never triggers link-count rollback. */
+  error_t sync_err = 0;
   struct node *tnp, *tmpnp;
   void *buf = alloca (diskfs_dirstat_size);
   struct dirstat *ds;
@@ -236,7 +239,8 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
 	}
 
       err = diskfs_dirrewrite (fnp, fdp, tdp, "..", tmpds);
-      diskfs_file_update (fnp, diskfs_synchronous);
+      if (!err)
+	  diskfs_note_update_error (&sync_err, fnp, diskfs_synchronous);
       if (err)
 	{
 	  assert_backtrace (tdp->dn_stat.st_nlink > 0);
@@ -287,12 +291,12 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
 	  tnp->dn_set_ctime = 1;
 	}
       diskfs_clear_directory (tnp, tdp, tocred);
-      diskfs_file_update (tnp, diskfs_synchronous);
+      diskfs_note_update_error (&sync_err, tnp, diskfs_synchronous);
     }
   else
     {
       err = diskfs_direnter (tdp, toname, fnp, ds, tocred);
-      diskfs_file_update (tdp, diskfs_synchronous);
+      diskfs_note_update_error (&sync_err, tdp, diskfs_synchronous);
     }
 
   if (err)
@@ -333,7 +337,7 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
   if (fnp->dn_stat.st_nlink == 0)
     diskfs_orphan_add (fnp);
   fnp->dn_set_ctime = 1;
-  diskfs_file_update (fdp, diskfs_synchronous);
+  diskfs_note_update_error (&sync_err, fdp, diskfs_synchronous);
   diskfs_node_update (fnp, diskfs_synchronous);
 
  out:
@@ -352,5 +356,7 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
      a synchronous mount: a commit here would wait for the outer handle
      to drain.  */
   diskfs_journal_stop_transaction (txn);
-  return err;
+  /* A deferred writeback failure fails the report unless a
+     step already failed (steps completed, so no rollback). */
+  return err ? err : sync_err;
 }

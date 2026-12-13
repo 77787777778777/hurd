@@ -520,7 +520,9 @@ diskfs_truncate (struct node *node, loff_t length)
     {
       diskfs_node_rdwr (node, (void *)zerocluster, length, bytes_per_cluster - offset,
                         1, 0, 0);
-      diskfs_file_update (node, 1);
+      err = diskfs_file_update_error (node, 1);
+      if (err)
+	return err;
     }
 
   pthread_rwlock_wrlock (&node->dn->alloc_lock);

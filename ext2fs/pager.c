@@ -946,12 +946,14 @@ diskfs_grow (struct node *node, off_t size, struct protid *cred)
 }
 
 /* This syncs a single file (NODE) to disk.  Wait for all I/O to complete
-   if WAIT is set.  NODE->lock must be held.  */
-void
-diskfs_file_update (struct node *node, int wait)
+   if WAIT is set.  NODE->lock must be held.  Returns the first
+   writeback error (pager sync or pokel sync), or 0. */
+error_t
+diskfs_file_update_error (struct node *node, int wait)
 {
   struct pager *pager;
   diskfs_transaction_t *txn;
+  error_t err = 0;
 
   /* File data is not journaled, so a file's pages are written back here.
      With a journal, a directory's blocks are: the commit makes its edits
@@ -968,7 +970,7 @@ diskfs_file_update (struct node *node, int wait)
 
       if (pager)
 	{
-	  pager_sync (pager, wait);
+	  err = pager_sync (pager, wait);
 	  ports_port_deref (pager);
 	}
     }
@@ -981,7 +983,13 @@ diskfs_file_update (struct node *node, int wait)
        data above on disk; waiting here would make the inode update force
        a commit.  */
     wait = 0;
-  pokel_sync_or_release (&diskfs_node_disknode (node)->indir_pokel, wait);
+  {
+    error_t perr = pokel_sync_or_release
+      (&diskfs_node_disknode (node)->indir_pokel, wait);
+
+    if (perr && !err)
+      err = perr;
+  }
 
   /* Every caller holds a handle except diskfs_S_file_sync, which opens
      none around the writeback above (holding one there would stall every
@@ -990,6 +998,15 @@ diskfs_file_update (struct node *node, int wait)
   txn = diskfs_journal_start_transaction ();
   diskfs_node_update (node, wait);
   diskfs_journal_stop_transaction (txn);
+
+  return err;
+}
+
+/* Compatibility shim for the historical void entry point. */
+void
+diskfs_file_update (struct node *node, int wait)
+{
+  diskfs_file_update_error (node, wait);
 }
 
 /* Invalidate any pager data associated with NODE.  */

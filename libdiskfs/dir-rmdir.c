@@ -91,9 +91,10 @@ diskfs_S_dir_rmdir (struct protid *dircred,
         diskfs_orphan_add (np);
       np->dn_set_ctime = 1;
       diskfs_clear_directory (np, dnp, dircred);
-      diskfs_file_update (np, diskfs_synchronous);
+      if (!error)
+	error = diskfs_file_update_error (np, diskfs_synchronous);
     }
-  diskfs_file_update (dnp, diskfs_synchronous);
+  diskfs_note_update_error (&error, dnp, diskfs_synchronous);
 
   return done (error, np);
 }

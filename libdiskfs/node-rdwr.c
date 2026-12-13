@@ -69,7 +69,9 @@ diskfs_node_rdwr (struct node *np,
   if (*amtread)
     {
       if (dir)
-	diskfs_file_update (np, diskfs_synchronous);
+	{
+	  diskfs_note_update_error (&err, np, diskfs_synchronous);
+	}
       else
 	diskfs_node_update (np, diskfs_synchronous);
     }

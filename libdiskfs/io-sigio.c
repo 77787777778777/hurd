@@ -33,12 +33,14 @@ diskfs_S_io_sigio (struct protid *cred)
   if (!((cred->po->openstat & O_FSYNC) || diskfs_synchronous))
     return 0;
 
+  error_t err;
+
   txn = diskfs_journal_start_transaction ();
   pthread_mutex_lock (&cred->po->np->lock);
 
-  diskfs_file_update (cred->po->np, 1);
+  err = diskfs_file_update_error (cred->po->np, 1);
 
   pthread_mutex_unlock (&cred->po->np->lock);
   diskfs_journal_end_transaction (txn, 1, 1);
-  return 0;
+  return err;
 }

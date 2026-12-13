@@ -41,15 +41,14 @@ _pager_S_memory_object_data_request (struct pager *p,
   /* Acquire the right to meddle with the pagemap */
   pthread_mutex_lock (&p->interlock);
 
-  /* sanity checks -- we don't do multi-page requests yet.  */
-  if (control != p->memobjcntl)
-    {
-      printf ("incg data request: wrong control port\n");
-      goto release_out;
-    }
+  /* Stale request for a dead incarnation (takeover, see
+     data-return.c): drop silently.  */
+  if (p->pager_state != NORMAL || control != p->memobjcntl)
+    goto release_out;
   if (length != __vm_page_size)
     {
-      printf ("incg data request: bad length size %lu\n", (unsigned long)length);
+      printf ("incg data request: bad length size %lu\n",
+		(unsigned long)length);
       goto release_out;
     }
   if (offset % __vm_page_size)
@@ -60,13 +59,6 @@ _pager_S_memory_object_data_request (struct pager *p,
 
   _pager_block_termination (p);	/* prevent termination until
 				   mark_object_error is done */
-
-  if (p->pager_state != NORMAL)
-    {
-      printf ("pager in wrong state for read\n");
-      goto allow_release_out;
-    }
-
   err = _pager_pagemap_resize (p, offset + length);
   if (err)
     goto allow_release_out;	/* Can't do much about the actual error.  */

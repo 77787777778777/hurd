@@ -102,10 +102,10 @@ pager_change_attributes (struct pager *p,
     {
       pthread_mutex_lock (&p->interlock);
 
-      /* Wait only while our generation is current and work is
-	 pending: a free bumps the generation, zeroes the counter
-	 and broadcasts, so a dead incarnation exits promptly.  */
-      while (ar->generation == my_generation && ar->attrs_pending)
+      /* A free or shutdown bumps the generation and broadcasts. */
+      while (ar->generation == my_generation
+	     && p->incarnation == my_generation
+	     && ar->attrs_pending)
 	pthread_cond_wait (&p->wakeup, &p->interlock);
 
       if (! --ar->threads_waiting)

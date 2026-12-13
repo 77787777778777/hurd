@@ -108,6 +108,7 @@ _pager_lock_object (struct pager *p,
 	 entry, which makes it equal to p->incarnation again but
 	 still != my_generation for a dead-incarnation waiter.  */
       while (lr->generation == my_generation
+	     && p->incarnation == my_generation
 	     && (lr->locks_pending > 0 || lr->pending_writes > 0))
 	pthread_cond_wait (&p->wakeup, &p->interlock);
       if (p->incarnation != my_generation)

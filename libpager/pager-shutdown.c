@@ -27,6 +27,11 @@ pager_shutdown (struct pager *p)
   pager_flush (p, 1);
   pthread_mutex_lock (&p->interlock);
   p->pager_state = SHUTDOWN;
+  /* Wake synchronous _pager_lock_object and pager_change_attributes
+     waiters: no kernel completion can arrive once shut down and the
+     receive right is destroyed, so without this they wait forever. */
+  p->incarnation++;
+  pthread_cond_broadcast (&p->wakeup);
   ports_destroy_right (p);
   pthread_mutex_unlock (&p->interlock);
 }

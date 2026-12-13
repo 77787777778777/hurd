@@ -61,15 +61,19 @@ _pager_do_write_request (struct pager *p,
   /* Acquire the right to meddle with the pagemap */
   pthread_mutex_lock (&p->interlock);
 
-  /* sanity checks -- we don't do multi-page requests yet.  */
-  if (control != p->memobjcntl)
-    {
-      printf ("incg data return: wrong control port\n");
-      goto release_out;
-    }
+  /* A return for a dead incarnation is expected after a
+     takeover (see object-terminate.c): the stored control is the
+     successor's, or there is none.  Drop silently rather than
+     writing into the successor's pagemap; by name alone a stale
+     return is indistinguishable from a bogus port, and the right
+     action is the same.  Only a bogus length/offset on the live
+     object is worth reporting.  */
+  if (p->pager_state != NORMAL || control != p->memobjcntl)
+    goto release_out;
   if (length % __vm_page_size)
     {
-      printf ("incg data return: bad length size %lu\n", (unsigned long)length);
+      printf ("incg data return: bad length size %lu\n",
+		(unsigned long)length);
       goto release_out;
     }
   if (offset % __vm_page_size)
@@ -77,13 +81,6 @@ _pager_do_write_request (struct pager *p,
       printf ("incg data return: misaligned request\n");
       goto release_out;
     }
-
-  if (p->pager_state != NORMAL)
-    {
-      printf ("pager in wrong state for write\n");
-      goto release_out;
-    }
-
   npages = length / __vm_page_size;
   pagerrs = alloca (npages * sizeof (error_t));
 
@@ -206,7 +203,8 @@ _pager_do_write_request (struct pager *p,
       for (int k = 0; k < pages_done; k++)
 	pagerrs[i_page + k] = 0;
 
-      /* Per-page the remaining suffix of the run, or the whole run if unsupported.  */
+      /* Per-page the remaining suffix of the run, or the
+	 whole run if unsupported.  */
       for (int k = i_page + pages_done; k < j_page; k++)
 	  pagerrs[k] = pager_write_page (p->upi,
 					 offset + (vm_page_size * k),
@@ -246,7 +244,8 @@ _pager_do_write_request (struct pager *p,
 
       if (pm_entries[i] & PM_PAGEINWAIT)
 	{
-	  memory_object_data_supply (p->memobjcntl,
+	  /* Validated control, not p->memobjcntl (see data-request.c). */
+	  memory_object_data_supply (control,
 				     offset + (vm_page_size * i),
 				     data + (vm_page_size * i),
 				     vm_page_size, 1,

@@ -96,50 +96,61 @@ disk_cache_info_free_push (struct disk_cache_info *p);
 
 #define FREE_PAGE_BUFS 24
 
+/* Pool of single-page buffers for fragmented pageins/pageouts.  The
+   pool is a stack of pages: handing out pops the head, freeing pushes
+   the page back.  Pages are refilled an arena at a time; the arena
+   allocation itself is kept in the stack, so a freed page is reused
+   without an mmap/munmap pair (the old code unmapped every freed
+   page, paying two VM ops per fragmented transfer and fragmenting
+   each arena).  The next pointer lives in the first word of the page
+   itself, which is dead while the page is pooled. */
+static pthread_mutex_t free_page_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *free_page_bufs;
+
 /* Returns a single page page-aligned buffer.  */
 static void *
 get_page_buf (void)
 {
-  static pthread_mutex_t free_page_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
-  static void *free_page_bufs;
-  static int num_free_page_bufs;
   void *buf;
 
   pthread_mutex_lock (&free_page_bufs_lock);
-  if (num_free_page_bufs > 0)
-    {
-      buf = free_page_bufs;
-      num_free_page_bufs --;
-      if (num_free_page_bufs > 0)
-	free_page_bufs += vm_page_size;
-#ifndef NDEBUG
-      else
-	free_page_bufs = 0;
-#endif /* ! NDEBUG */
-    }
-  else
-    {
-      assert_backtrace (free_page_bufs == 0);
-      buf = mmap (0, vm_page_size * FREE_PAGE_BUFS,
-		  PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
-      if (buf == MAP_FAILED)
-	buf = 0;
-      else
-	{
-	  free_page_bufs = buf + vm_page_size;
-	  num_free_page_bufs = FREE_PAGE_BUFS - 1;
-	}
-    }
-
+  buf = free_page_bufs;
+  if (buf)
+    free_page_bufs = *(void **) buf;
   pthread_mutex_unlock (&free_page_bufs_lock);
+
+  if (buf)
+    return buf;
+
+  /* Refill: one arena, pushed as a stack, first page handed out. */
+  buf = mmap (0, vm_page_size * FREE_PAGE_BUFS,
+	      PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
+  if (buf == MAP_FAILED)
+    return 0;
+
+  pthread_mutex_lock (&free_page_bufs_lock);
+  for (int i = 1; i < FREE_PAGE_BUFS; i++)
+    {
+      void **slot = (void **) ((char *) buf + i * vm_page_size);
+      *slot = free_page_bufs;
+      free_page_bufs = slot;
+    }
+  pthread_mutex_unlock (&free_page_bufs_lock);
+
   return buf;
 }
 
-/* Frees a block returned by get_page_buf.  */
+/* Frees a block returned by get_page_buf: back onto the pool stack,
+   so it is reused without a VM round-trip. */
 static inline void
 free_page_buf (void *buf)
 {
-  munmap (buf, vm_page_size);
+  if (!buf)
+    return;
+  pthread_mutex_lock (&free_page_bufs_lock);
+  *(void **) buf = free_page_bufs;
+  free_page_bufs = buf;
+  pthread_mutex_unlock (&free_page_bufs_lock);
 }
 
 /* Find the location on disk of page OFFSET in NODE.  Return the disk block
@@ -331,6 +342,8 @@ pending_blocks_write (struct pending_blocks *pb)
 	/* Put what we're going to write into a page-aligned buffer.  */
 	{
 	  void *page_buf = get_page_buf ();
+	  if (!page_buf)
+	    return ENOMEM;
 	  memcpy ((void *)page_buf, pb->buf + pb->offs, length);
 	  err = journal_store_write (pb->block, length, page_buf, &amount,
 				     pb->disk_cache);

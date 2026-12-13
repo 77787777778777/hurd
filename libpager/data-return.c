@@ -300,14 +300,27 @@ _pager_do_write_request (struct pager *p,
 	}
 
   for (ll = lock_list; ll; ll = ll->next)
-    if (!--ll->lr->pending_writes && !ll->lr->locks_pending)
-      wakeup = 1;
+    {
+      /* Clamp at zero: an incarnation takeover may have zeroed
+	 the counters while this write was in flight (the noterm
+	 waits added to those paths should prevent it, but a
+	 negative count would strand every later waiter that
+	 coalesces onto this stale entry).  Treat <= 0 as done. */
+      if (ll->lr->pending_writes > 0)
+	ll->lr->pending_writes--;
+      if (ll->lr->pending_writes <= 0 && ll->lr->locks_pending <= 0)
+	wakeup = 1;
+    }
 
   if (wakeup)
     pthread_cond_broadcast (&p->wakeup);
 
  notify:
-  _pager_allow_termination (p);
+  /* Keep holding noterm across the notify tail: pm_entries points
+     into the pagemap, freed only after noterm drains.  Allowing
+     termination here would let a free land between this unlock
+     and the per-page error clear below.  The evict callback runs
+     unlocked, as before; noterm is released once, at the end.  */
   pthread_mutex_unlock (&p->interlock);
 
   for (i = 0; i < npages; i++)
@@ -328,6 +341,10 @@ _pager_do_write_request (struct pager *p,
 	  pthread_mutex_unlock (&p->interlock);
 	}
     }
+
+  pthread_mutex_lock (&p->interlock);
+  _pager_allow_termination (p);
+  pthread_mutex_unlock (&p->interlock);
 
   return 0;
 

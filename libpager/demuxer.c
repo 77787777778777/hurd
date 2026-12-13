@@ -232,23 +232,24 @@ worker_func (void *arg)
       mig_reply_header_t *request = (mig_reply_header_t *) request_inp (r);
       mig_reply_header_t *reply = &reply_msg;
 
+      /* Destroy the request message unconditionally: handlers
+	 treat control/name as borrowed message copies and never
+	 deallocate them (the init handler takes counted refs for the
+	 stored pair, see object-init.c), so this destroy is their
+	 only release.  MOVE_RECEIVE payloads (terminate, copy) die
+	 here as intended.  Spare the reply port so the error reply
+	 below can still be sent.  */
+      request->Head.msgh_remote_port = MACH_PORT_NULL;
+      mach_msg_destroy (&request->Head);
+
       switch (reply->RetCode)
 	{
-	case KERN_SUCCESS:
-	  /* Hunky dory.  */
-	  break;
-
 	case MIG_NO_REPLY:
 	  /* The server function wanted no reply sent.
 	     Loop for another request.	*/
 	  continue;
 
 	default:
-	  /* Some error; destroy the request message to release any
-	     port rights or VM it holds.  Don't destroy the reply port
-	     right, so we can send an error message.  */
-	  request->Head.msgh_remote_port = MACH_PORT_NULL;
-	  mach_msg_destroy (&request->Head);
 	  break;
 	}
 

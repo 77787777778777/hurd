@@ -44,14 +44,20 @@ _pager_S_memory_object_lock_completed (struct pager *p,
       goto out;
     }
 
-  mach_port_deallocate (mach_task_self (), control);
+  /* Do not deallocate control here: it is the message's MAKE_SEND
+     copy, destroyed by the demuxer worker after we return (see
+     object-init.c).  The stored reference is released only by
+     _pager_free_structure.  */
 
   for (lr = p->lock_requests; lr; lr = lr->next)
     if (lr->start == offset && lr->end == offset + length)
       {
-	if (lr->locks_pending)
+	if (lr->locks_pending > 0)
 	  --lr->locks_pending;
-	if (!lr->locks_pending && !lr->pending_writes)
+	/* <= 0, not == 0: a takeover may have zeroed counters under
+	   an in-flight completion, and a negative pending_writes
+	   must still count as done or waiters never wake.  */
+	if (lr->locks_pending <= 0 && lr->pending_writes <= 0)
 	  pthread_cond_broadcast (&p->wakeup);
 	break;
       }

@@ -32,6 +32,7 @@ _pager_lock_object (struct pager *p,
 {
   vm_size_t i;
   struct lock_request *lr = 0;
+  unsigned my_generation = 0;
 
   pthread_mutex_lock (&p->interlock);
   if (p->pager_state != NORMAL)
@@ -42,9 +43,24 @@ _pager_lock_object (struct pager *p,
 
   if (sync)
     {
+      /* Stamp the incarnation generation: if the pager is freed
+	 or taken over while we wait, the generation moves and we
+	 fail with EIO below rather than false success.  Joining a
+	 reused entry restamps it; old waiters key on p->incarnation,
+	 not lr->generation, so they still fail correctly.  */
+      my_generation = p->incarnation;
       for (lr = p->lock_requests; lr; lr = lr->next)
 	if (lr->start == offset && lr->end == offset + size)
 	  {
+	    if (lr->generation != my_generation)
+	      {
+		/* Only dead-incarnation waiters remain (or none):
+		   join cleanly under the new generation.  Dead-
+		   incarnation waiters still blocked on this entry
+		   fail on the incarnation check below.  */
+		lr->generation = my_generation;
+		lr->error = 0;
+	      }
 	    lr->locks_pending++;
 	    lr->threads_waiting++;
 	    break;
@@ -57,6 +73,7 @@ _pager_lock_object (struct pager *p,
 	  lr->end = offset + size;
 	  lr->pending_writes = 0;
 	  lr->error = 0;
+	  lr->generation = my_generation;
 	  lr->locks_pending = 1;
 	  lr->threads_waiting = 1;
 	  lr->next = p->lock_requests;
@@ -77,16 +94,31 @@ _pager_lock_object (struct pager *p,
 
   if (sync)
     {
-      while (lr->locks_pending || lr->pending_writes)
+      /* <= 0 counts as done: a counter driven negative by a
+	 takeover racing an in-flight completion must not strand
+	 this waiter (see data-return.c).  Wait only while our
+	 generation is current and work is pending: a free bumps
+	 the generation, zeroes the counters and broadcasts, so a
+	 dead incarnation falls through to the EIO result below
+	 instead of reporting false success.  Note lr->generation
+	 is restamped by a successor registration reusing this
+	 entry, which makes it equal to p->incarnation again but
+	 still != my_generation for a dead-incarnation waiter.  */
+      while (lr->generation == my_generation
+	     && (lr->locks_pending > 0 || lr->pending_writes > 0))
 	pthread_cond_wait (&p->wakeup, &p->interlock);
-
-      /* Threads coalesced onto the same range share lr->error (first
-	 failure wins for all of them).  A late joiner can therefore
-	 inherit an earlier waiter's writeback failure even if its own
-	 lock request completed cleanly: conservative (fails safe,
-	 never reports false success), at the cost of a spurious
-	 error for a redundant sync. */
-      err = lr->error;
+      if (p->incarnation != my_generation)
+	err = EIO;
+      else
+	{
+	  /* Threads coalesced onto the same range share lr->error
+	     (first failure wins for all of them).  A late joiner
+	     can therefore inherit an earlier waiter's writeback
+	     failure even if its own lock request completed cleanly:
+	     conservative (fails safe, never reports false success),
+	     at the cost of a spurious error for a redundant sync. */
+	  err = lr->error;
+	}
   
       if (! --lr->threads_waiting)
 	{

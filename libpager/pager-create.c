@@ -44,6 +44,7 @@ _pager_create (size_t size,
   p->memobjname = MACH_PORT_NULL;
   p->noterm = 0;
   p->termwaiting = 0;
+  p->incarnation = 0;
   p->pagemap = 0;
   p->pagemapsize = 0;
 

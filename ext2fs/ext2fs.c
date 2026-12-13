@@ -58,7 +58,10 @@ struct store_parsed *store_parsed;
 
 char *diskfs_disk_name;
 
-pthread_spinlock_t global_lock = PTHREAD_SPINLOCK_INITIALIZER;
+/* A mutex, not a spinlock: holders call the journal and fault disk-cache
+   pages in, so they can block for arbitrarily long.  Spinning contenders
+   would burn a whole CPU for the duration. */
+pthread_mutex_t global_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_spinlock_t modified_global_blocks_lock = PTHREAD_SPINLOCK_INITIALIZER;
 
 struct ext2_super_block *sblock;

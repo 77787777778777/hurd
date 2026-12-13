@@ -52,9 +52,11 @@ static int disk_cache_initialized;
 #define MAY_CACHE 1
 #endif
 
-#define STATS
-
-#ifdef STATS
+/* Pager transfer counters, off by default: each increment takes a
+   spinlock on the pager hot path, and nothing reads the counters.
+   Define EXT2FS_PAGER_STATS (e.g. CFLAGS=-DEXT2FS_PAGER_STATS) to
+   enable them for debugging. */
+#ifdef EXT2FS_PAGER_STATS
 struct ext2fs_pager_stats
 {
   pthread_spinlock_t lock;
@@ -81,9 +83,9 @@ do { pthread_spin_lock (&ext2s_pager_stats.lock);			      \
      ext2s_pager_stats.field++;						      \
      pthread_spin_unlock (&ext2s_pager_stats.lock); } while (0)
 
-#else /* !STATS */
-#define STAT_INC(field) /* nop */0
-#endif /* STATS */
+#else /* !EXT2FS_PAGER_STATS */
+#define STAT_INC(field) do { } while (0)
+#endif /* EXT2FS_PAGER_STATS */
 
 #ifndef EXT2_BULK_MAX_BLOCKS
 #define EXT2_BULK_MAX_BLOCKS 128

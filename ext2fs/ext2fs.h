@@ -71,6 +71,9 @@ typedef __u32 block_t;
 
 /* ---------------------------------------------------------------- */
 
+/* A pending modification range.  Entries in a pokel are sorted by
+   offset and coalesced (no overlaps); see pokel.c.  The next field is
+   unused with the array layout, kept only for the struct's shape. */
 struct poke
 {
   vm_offset_t offset;
@@ -80,7 +83,9 @@ struct poke
 
 struct pokel
 {
-  struct poke *pokes, *free_pokes;
+  struct poke *pokes;
+  int n_pokes;
+  int cap_pokes;
   pthread_spinlock_t lock;
   struct pager *pager;
   void *image;
@@ -552,7 +557,7 @@ void ext2_recover_orphan_list (void);
 
 /* What to lock if changing global data data (e.g., the superblock or block
    group descriptors or bitmaps).  */
-extern pthread_spinlock_t global_lock;
+extern pthread_mutex_t global_lock;
 
 /* Where to record such changes.  */
 extern struct pokel global_pokel;

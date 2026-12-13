@@ -202,7 +202,7 @@ diskfs_set_hypermetadata (int wait, int clean)
      necessarily after it.  A copy made without the lock could take the
      flag and miss the field, and the writer's own copy would then find
      the flag clear.  */
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   /* The needs_recovery flag is not handled here: see
      ext2_set_needs_recovery and ext2_clear_needs_recovery.  */
@@ -226,7 +226,7 @@ diskfs_set_hypermetadata (int wait, int clean)
         }
     }
   dirty = sblock_dirty;
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 
   if (dirty)
     {
@@ -240,12 +240,12 @@ diskfs_set_hypermetadata (int wait, int clean)
       block_t blk = boffs_block (bptr_offs (mapped_sblock));
       journal_get_write_access (txn, blk);
 
-      pthread_spin_lock (&global_lock);
+      pthread_mutex_lock (&global_lock);
       /* Before writing, set the time of write */
       sblock->s_wtime = htole32 (diskfs_mtime->seconds);
       sblock_dirty = 0;
       memcpy (mapped_sblock, sblock, SBLOCK_SIZE);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
 
       disk_cache_block_ref_ptr (mapped_sblock);
       record_global_poke (mapped_sblock);
@@ -285,7 +285,7 @@ write_needs_recovery_flag (int set)
 
   /* Under global_lock, as diskfs_set_hypermetadata copies SBLOCK over
      MAPPED_SBLOCK under it.  */
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   if (set)
     {
       sblock->s_feature_incompat |= flag;
@@ -297,7 +297,7 @@ write_needs_recovery_flag (int set)
       sblock->s_feature_incompat &= ~flag;
       mapped_sblock->s_feature_incompat &= ~flag;
     }
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 
   err = store_read (store, SBLOCK_OFFS >> store->log2_block_size,
 		    SBLOCK_SIZE, (void **) &disk_sblock, &amount);

@@ -68,12 +68,12 @@ diskfs_free_node (struct node *np, mode_t old_mode)
 
   ext2_free_xattr_block (np);
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   if (inum < EXT2_FIRST_INO (sblock) || inum > le32toh (sblock->s_inodes_count))
     {
       ext2_error ("reserved inode or nonexistent inode: %" PRIu64, inum);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return;
     }
 
@@ -85,7 +85,7 @@ diskfs_free_node (struct node *np, mode_t old_mode)
   gdp_bitmap_blk = le32toh (gdp->bg_inode_bitmap);
   bh = disk_cache_block_ref (gdp_bitmap_blk);
 
-  /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+  /* Called under global_lock; see ext2_free_blocks.  */
   journal_get_write_access (txn, gdp_bitmap_blk);
   journal_get_write_access (txn, gdp_block);
   if (!clear_bit (bit, bh))
@@ -106,7 +106,7 @@ diskfs_free_node (struct node *np, mode_t old_mode)
 
   disk_cache_block_deref (bh);
   sblock_dirty = 1;
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   alloc_sync(0);
 }
 
@@ -132,7 +132,7 @@ ext2_alloc_inode (ino_t dir_inum, mode_t mode)
   struct ext2_group_desc *tmp;
   diskfs_transaction_t *txn = journal_thread_transaction ();
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
 repeat:
   assert_backtrace (bh == NULL);
@@ -227,7 +227,7 @@ repeat:
 
   if (!gdp)
     {
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return 0;
     }
 
@@ -236,7 +236,7 @@ repeat:
        find_first_zero_bit ((uint32_t *) bh, le32toh (sblock->s_inodes_per_group)))
       < le32toh (sblock->s_inodes_per_group))
     {
-      /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+      /* Called under global_lock; see ext2_free_blocks.  */
       journal_get_write_access (txn, le32toh (gdp->bg_inode_bitmap));
       if (set_bit (inum, bh))
 	{
@@ -280,7 +280,7 @@ repeat:
 
  sync_out:
   assert_backtrace (bh == NULL);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   alloc_sync (0);
 
   /* Make sure the coming read_node won't complain about bad
@@ -395,7 +395,7 @@ ext2_count_free_inodes (void)
   struct ext2_group_desc *gdp;
   int i;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   desc_count = 0;
   bitmap_count = 0;
@@ -414,7 +414,7 @@ ext2_count_free_inodes (void)
     }
   ext2_debug ("stored = %u, computed = %lu, %lu",
 	      le32toh (sblock->s_free_inodes_count), desc_count, bitmap_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   return desc_count;
 #else
   return le32toh (sblock->s_free_inodes_count);
@@ -430,7 +430,7 @@ ext2_check_inodes_bitmap (void)
   struct ext2_group_desc *gdp;
   unsigned long bitmap_count, x;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   bitmap_count = 0;
   gdp = NULL;
@@ -452,5 +452,5 @@ ext2_check_inodes_bitmap (void)
 		"stored = %lu, counted = %lu",
 		(unsigned long) le32toh (sblock->s_free_inodes_count), bitmap_count);
 
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }

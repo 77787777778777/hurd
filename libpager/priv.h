@@ -25,9 +25,16 @@
 #include "pager.h"
 #include <hurd/ports.h>
 
-/* Define this if you think the kernel is sending memory_object_init
-   out of sequence with memory_object_terminate. */
-/* #undef KERNEL_INIT_RACE */
+/* The kernel sends memory_object_init out of sequence with
+   memory_object_terminate: it kills an object (and thus its
+   control/name rights) when the last reference drops, and queues
+   terminate asynchronously; a remap of the same pager port can
+   therefore send a new init before the old terminate is processed.
+   Dropping that init leaves the new object not-ready forever (its
+   faults wait on PAGER_READY).  The init handler takes over
+   immediately (it does not queue for replay: queued rights can die
+   before the replay runs).  See object-init.c for the
+   counted-ownership invariant on the stored control/name rights. */
 
 struct pager
 {
@@ -59,11 +66,10 @@ struct pager
 
   int termwaiting:1;
 
-#ifdef KERNEL_INIT_RACE
-  /* Out of sequence object_init calls waiting for
-     terminations. */
-  struct pending_init *init_head, *init_tail;
-#endif
+  /* Bumped by _pager_free_structure; lock waiters stamp their
+     registration generation (see struct lock_request below) so a
+     free racing their wait wakes them promptly.  */
+  unsigned incarnation;
 
   short *pagemap;
   vm_size_t pagemapsize;	/* number of elements in PAGEMAP */
@@ -80,6 +86,13 @@ struct lock_request
      or 0.  _pager_do_write_request records it while holding
      interlock; a waiting _pager_lock_object returns it. */
   error_t error;
+  /* Incarnation generation when this entry was last registered by a
+     _pager_lock_object waiter.  _pager_free_structure bumps the
+     pager generation, so waiters compare against that (not this
+     field) to exit their wait promptly; a successor registration
+     restamps this field, so reused entries do not look like the
+     dead incarnation.  */
+  unsigned generation;
 };
 
 struct attribute_request
@@ -90,15 +103,6 @@ struct attribute_request
   int threads_waiting;
   int attrs_pending;
 };
-
-#ifdef KERNEL_INIT_RACE
-struct pending_init
-{
-  mach_port_t control;
-  mach_port_t name;
-  struct pending_init *next;
-};
-#endif
 
 enum page_errors
 {

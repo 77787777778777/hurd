@@ -26,23 +26,21 @@ void
 _pager_clean (void *arg)
 {
   struct pager *p = arg;
-#ifdef KERNEL_INIT_RACE
-  struct pending_init *i, *tmp;
-#endif  
 
   if (p->pager_state != NOTINIT)
     {
       pthread_mutex_lock (&p->interlock);
-      _pager_free_structure (p);
-#ifdef KERNEL_INIT_RACE
-      for (i = p->init_head; i; i = tmp)
+      /* As in the terminate handler: never free the structure
+	 under data_return/data_request handlers holding noterm.
+	 Freeing first zeroed their pending_writes counters, and
+	 their completions then drove the counters below zero on
+	 stale list entries, stranding synchronous lock waiters.  */
+      while (p->noterm)
 	{
-	  mach_port_deallocate (mach_task_self (), i->control);
-	  mach_port_deallocate (mach_task_self (), i->name);
-	  tmp = i->next;
-	  free (i);
+	  p->termwaiting = 1;
+	  pthread_cond_wait (&p->wakeup, &p->interlock);
 	}
-#endif
+      _pager_free_structure (p);
       pthread_mutex_unlock (&p->interlock);
     }
 

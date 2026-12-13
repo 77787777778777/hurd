@@ -19,6 +19,15 @@
 #include "memory_object_S.h"
 #include <stdio.h>
 
+/* Counted ownership: init's control/name arrive MAKE_SEND in the
+   request message copy.  That copy is destroyed by the demuxer
+   after this handler returns, so it cannot be the stored reference;
+   store instead one extra mach_port_mod_refs() reference taken
+   here, while the message copy still pins the name.  The counted
+   reference keeps the numeric name ours until we deallocate it,
+   which makes later deallocation by name safe even if a successor
+   init was already received.  Handlers must never deallocate the
+   message's copies themselves.  */
 /* Implement the object initialiation call as described in
    <mach/memory_object.defs>.  */
 kern_return_t
@@ -27,6 +36,8 @@ _pager_S_memory_object_init (struct pager *p,
 				  mach_port_t name,
 				  vm_size_t pagesize)
 {
+  kern_return_t kr;
+
   if (!p
       || p->port.class != _pager_class)
     return EOPNOTSUPP;
@@ -39,38 +50,77 @@ _pager_S_memory_object_init (struct pager *p,
       goto out;
     }
 
-  if (p->pager_state != NOTINIT)
+  if (p->pager_state == SHUTDOWN)
     {
-#ifdef KERNEL_INIT_RACE
-      struct pending_init *i = malloc (sizeof (struct pending_init));
-      if (!i)
+      /* pager_shutdown is terminal for this pager (it destroyed
+	 the receive right): never resurrect it.  Drop the init; the
+	 demuxer destroy releases the message copies.  */
+      goto out;
+    }
+
+  if (p->pager_state == NORMAL)
+    {
+      /* New object on this port before the old terminate was
+	 processed (the kernel queues terminate asynchronously when
+	 the last reference drops).  Take over now: dropping the init
+	 strands the new object's faults on PAGER_READY, and queueing
+	 it for replay loses if the queued rights die first.  Once
+	 handlers drain (below), the free resets pagemap and counters
+	 and wakes the dead incarnation's waiters; the late terminate
+	 then mismatches the stored pair and is ignored.  */
+      /* Wait out data_return/data_request BEFORE freeing: they
+	 hold noterm across pagemap use and I/O, and freeing first
+	 would pull the pagemap and counters from under them.  New
+	 lock registrations during the wait are zeroed and woken
+	 by the free below.  */
+      while (p->noterm)
 	{
-	  error_t err = errno;
-	  printf ("failed to allocate memory for pending_init");
-	  pthread_mutex_unlock (&p->interlock);
-	  return err;
+	  p->termwaiting = 1;
+	  pthread_cond_wait (&p->wakeup, &p->interlock);
 	}
 
-      printf ("pager out-of-sequence init\n");
-      i->control = control;
-      i->name = name;
+      _pager_free_structure (p);
+    }
 
-      i->next = 0;
-      if (p->init_tail)
-	p->init_tail->next = i;
-      else
-	p->init_head = i;
-      p->init_tail = i;
-#else
-      printf ("pager dup init\n");
-#endif      
+  /* Take our own counted references before storing (see the note
+     above).  On failure, do not store a name we do not own: stay
+     NOTINIT and let the demuxer destroy release the copies.  */
+  kr = mach_port_mod_refs (mach_task_self (), control,
+			   MACH_PORT_RIGHT_SEND, 1);
+  if (kr)
+    {
+      printf ("pager init: cannot reference control port %u (%d)\n",
+	      control, kr);
+      goto out;
+    }
+  kr = mach_port_mod_refs (mach_task_self (), name,
+			   MACH_PORT_RIGHT_SEND, 1);
+  if (kr)
+    {
+      mach_port_deallocate (mach_task_self (), control);
+      printf ("pager init: cannot reference name port %u (%d)\n",
+	      name, kr);
       goto out;
     }
 
   p->memobjcntl = control;
   p->memobjname = name;
 
-  memory_object_ready (control, p->may_cache, p->copy_strategy);
+  kr = memory_object_ready (control, p->may_cache, p->copy_strategy);
+  if (kr)
+    {
+      /* Readiness failed: the object is dead or dying.  Stay
+	 NOTINIT so a later init can take over cleanly, and drop our
+	 counted references (the demuxer destroy releases the message
+	 copies).  */
+      printf ("pager init: memory_object_ready failed %d ctl=%u\n",
+	      kr, control);
+      p->memobjcntl = MACH_PORT_NULL;
+      p->memobjname = MACH_PORT_NULL;
+      mach_port_deallocate (mach_task_self (), control);
+      mach_port_deallocate (mach_task_self (), name);
+      goto out;
+    }
 
   p->pager_state = NORMAL;
 

@@ -2164,6 +2164,54 @@ diskfs_journal_should_retry_alloc (int *retries)
   return 1;
 }
 
+/* Thread-local directory reservations in progress, LIFO:
+   pushed on reserve, popped on hand-over or release.
+   Abandon gives up the innermost after a caught fault, so
+   commit logs no empty shadow.  A stack, not a slot:
+   rename nesting would lose the outer reservation.
+   Re-reserving a tracked block does not push again (the
+   journal buffer already exists; abandon tracks blocks,
+   not reserves), and pops remove the matching entry
+   wherever it sits, so completion order cannot strand
+   stale entries.  Past the cap the reservation is
+   untracked (logged); edits nest only a few deep.  */
+#define JOURNAL_DIR_RESERVED_MAX 4
+static __thread block_t journal_dir_reserved_stack[4];
+static __thread int journal_dir_reserved_depth;
+
+/* Drop BLK from the calling thread's reservation stack. */
+static void
+journal_dir_reserved_pop (block_t blk)
+{
+  int i;
+
+  for (i = journal_dir_reserved_depth - 1; i >= 0; i--)
+    if (journal_dir_reserved_stack[i] == blk)
+      {
+	memmove (&journal_dir_reserved_stack[i],
+		 &journal_dir_reserved_stack[i + 1],
+		 (journal_dir_reserved_depth - i - 1) * sizeof (block_t));
+	journal_dir_reserved_depth--;
+	return;
+      }
+}
+
+/* Give up the calling thread's innermost outstanding
+   directory reservation, if any (see the hook comment in
+   diskfs.h).  No journal lock is held on entry; release
+   takes it.  */
+void
+diskfs_journal_abandon_dirblock (void)
+{
+  block_t blk;
+
+  if (journal_dir_reserved_depth <= 0)
+    return;
+  blk = journal_dir_reserved_stack[--journal_dir_reserved_depth];
+  if (blk)
+    journal_release_access (journal_thread_transaction (), blk);
+}
+
 void
 journal_mark_dirty (diskfs_transaction_t *txn, block_t fs_blocknr)
 {
@@ -2484,6 +2532,23 @@ journal_get_write_access_external (diskfs_transaction_t *txn,
     JRNL_LOG_WARN
       ("Didn't manage to get journal write access for block %u. (%s).",
        fs_blocknr, strerror (err));
+  else
+    {
+      int tracked = 0;
+      int i;
+
+      for (i = 0; i < journal_dir_reserved_depth; i++)
+	if (journal_dir_reserved_stack[i] == fs_blocknr)
+	  tracked = 1;
+      if (!tracked
+	  && journal_dir_reserved_depth < JOURNAL_DIR_RESERVED_MAX)
+	journal_dir_reserved_stack[journal_dir_reserved_depth++]
+	  = fs_blocknr;
+      else if (!tracked)
+	JRNL_LOG_WARN ("Directory reservation stack full for block %u; "
+		       "caught-fault abandon cannot track it.",
+		       fs_blocknr);
+    }
   JOURNAL_UNLOCK (journal);
   return err;
 }
@@ -2500,6 +2565,8 @@ journal_mark_dirty_external (diskfs_transaction_t *txn, block_t fs_blocknr,
   journal_buffer_t *jb;
   journal_t *journal;
   error_t err;
+
+  journal_dir_reserved_pop (fs_blocknr);
 
   if (!ext2_journal || !txn)
     return 0;
@@ -2553,6 +2620,7 @@ journal_release_access (diskfs_transaction_t *txn, block_t fs_blocknr)
   journal_buffer_t *jb;
   journal_t *journal;
 
+  journal_dir_reserved_pop (fs_blocknr);
   if (!txn || !(journal = journal_lock_current ()))
     return;
 

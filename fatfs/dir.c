@@ -100,6 +100,18 @@ diskfs_null_dirstat (struct dirstat *ds)
   ds->type = LOOKUP;
 }
 
+/* Unmap DS's directory mapping and reset it to the ignored
+   state, so a later drop cannot unmap the same range again
+   and destroy a live mapping that reused the address.  */
+static void
+dirstat_unmap (struct dirstat *ds)
+{
+  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  ds->mapbuf = 0;
+  ds->mapextent = 0;
+  ds->type = LOOKUP;
+}
+
 /* Forward declaration.  */
 static error_t
 dirscanblock (vm_address_t blockoff, struct node *dp, int idx,
@@ -624,7 +636,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
           err = diskfs_grow (dp, oldsize + bytes_per_cluster, cred);
           if (err)
             {
-              munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+              dirstat_unmap (ds);
               return err;
             }
 	  memset ((caddr_t) ds->mapbuf + oldsize, 0, bytes_per_cluster);
@@ -678,7 +690,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   /* Mark the directory inode has having been written.  */
   dp->dn_set_mtime = 1;
 
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
 
   diskfs_file_update (dp, 1);
 
@@ -706,7 +718,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 
   dp->dn_set_mtime = 1;
 
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
 
   diskfs_file_update (dp, 1);
 
@@ -762,7 +774,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   /*  Put the new key in the vinode.  */
   vi_change (vi_lookup (np->cache_id), entry_key);
    
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
 
   dp->dn_set_mtime = 1;
   diskfs_file_update (dp, 1);
@@ -822,8 +834,7 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
   if (ds->type != LOOKUP)
     {
       assert_backtrace (ds->mapbuf);
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-      ds->type = LOOKUP;
+      dirstat_unmap (ds);
     }
   return 0;
 }

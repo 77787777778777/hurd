@@ -22,6 +22,9 @@
 
 #include <mach.h>
 #include <hurd.h>
+#include <hurd/sigpreempt.h>
+#include <signal.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <hurd/ports.h>
 #include <hurd/fshelp.h>
@@ -184,6 +187,49 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
 
 /* Bits the user is permitted to set with io_*_openmodes */
 #define HONORED_STATE_MODES (O_APPEND|O_ASYNC|O_FSYNC|O_NONBLOCK|O_NOATIME)
+
+/* Run CALL (a direnter/dirremove/dirrewrite hard edit) under a
+   fault catch.  The edit dereferences ds->entry inside the
+   dirsearch mapping with no preemptor of its own, so a fault
+   there must fail the operation with EIO, not kill the
+   translator.  On a caught fault, give up any journal
+   reservation the edit took but never handed over and drop
+   the dirstat (outside the catching code); a fault past
+   hand-over is reported like any other hard error and not
+   undone: the caller's transaction stops without
+   committing, but bytes already written into the live
+   mapping are not rolled back.  The result is seeded at EIO
+   and tested explicitly, so a hurd_catch_signal that returns
+   operate's result cannot turn a real hard error (ENOSPC,
+   say) into EIO.  Stores the result in ERR.  */
+#define diskfs_catch_hard(err, call, dp, ds)				\
+  do {									\
+    error_t herr_ = EIO;						\
+    int caught_ = 0;							\
+    error_t operate_ (struct hurd_signal_preemptor *pe)			\
+      {									\
+	(void) pe;							\
+	herr_ = (call);							\
+	return herr_;							\
+      }									\
+    sigset_t mask_;							\
+    sigemptyset (&mask_);						\
+    sigaddset (&mask_, SIGSEGV);					\
+    sigaddset (&mask_, SIGBUS);						\
+    err = hurd_catch_signal (mask_, 0, ~0UL, &operate_, SIG_ERR);	\
+    if (err && herr_ == EIO)						\
+      caught_ = 1;							\
+    else if (err && herr_ != EIO)					\
+      err = 0;								\
+    if (caught_)							\
+      {									\
+	diskfs_journal_abandon_dirblock ();				\
+	diskfs_drop_dirstat (dp, ds);					\
+	err = EIO;							\
+      }									\
+    else								\
+      err = herr_;							\
+  } while (0)
 
 /* Bits that are turned off after open */
 #define OPENONLY_STATE_MODES \

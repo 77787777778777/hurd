@@ -20,6 +20,7 @@
 
 #include <errno.h>
 #include "diskfs.h"
+#include "priv.h"
 #include <hurd/hurd_types.h>
 
 /* This will only be called after a successful call to diskfs_lookup
@@ -39,7 +40,7 @@ diskfs_dirremove (struct node *dp,
 
   diskfs_purge_lookup_cache (dp, np);
 
-  err = diskfs_dirremove_hard (dp, ds);
+  diskfs_catch_hard (err, diskfs_dirremove_hard (dp, ds), dp, ds);
 
   if (!err && dp->dirmod_reqs)
     diskfs_notice_dirchange (dp, DIR_CHANGED_UNLINK, name);

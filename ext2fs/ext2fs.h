@@ -126,6 +126,9 @@ void pokel_inherit (struct pokel *pokel, struct pokel *from);
 extern int test_bit (unsigned num, unsigned char *bitmap);
 extern int set_bit (unsigned num, unsigned char *bitmap);
 extern int clear_bit (unsigned num, unsigned char *bitmap);
+extern unsigned long count_bits_and_clear_range (unsigned num,
+						 unsigned long count,
+						 unsigned char *bitmap);
 
 #if defined(__USE_EXTERN_INLINES) || defined(EXT2FS_DEFINE_EI)
 /* Returns TRUE if bit NUM is set in BITMAP.  */
@@ -155,6 +158,67 @@ clear_bit (unsigned num, unsigned char *bitmap)
   uint32_t *const bw = (uint32_t *) bitmap + (num >> 5);
   const uint_fast32_t mask = 1U << (num & 31);
   return (*bw & mask) ? (*bw &= ~mask, mask) : 0;
+}
+
+/* Word-parallel range clear: COUNT bits starting at
+   NUM, returning how many were set --
+   the number the caller must add to its free count, or subtract
+   from its busy/reserved count, in one step instead of per bit.
+   Middle words are bulk-assigned, edge words masked, so a large
+   free/truncate run is O(count/32) word ops plus one popcount pass
+   instead of O(count) bit ops with per-bit counter updates under
+   global_lock.  NOT atomic, like set_bit/clear_bit: the caller
+   holds the serializing lock. */
+EXT2FS_EI unsigned long
+count_bits_and_clear_range (unsigned num, unsigned long count,
+			    unsigned char *bitmap)
+{
+  uint32_t *bw = (uint32_t *) bitmap + (num >> 5);
+  unsigned long nset = 0;
+  unsigned start_bit = num & 31;
+
+  if (!count)
+    return 0;
+
+  /* Head word: bits [start_bit, min(32, count)). */
+  {
+    unsigned long head = count < (32 - start_bit) ? count : (32 - start_bit);
+    uint_fast32_t mask = (head == 32 ? 0xffffffffU
+				    : ((1U << head) - 1U) << start_bit);
+    uint_fast32_t old = *bw;
+    uint_fast32_t cleared = old & mask;
+
+    nset += __builtin_popcount (cleared);
+    *bw = old & ~mask;
+    count -= head;
+    if (!count)
+      return nset;
+    bw++;
+  }
+
+  /* Middle words: whole words inside the range. */
+  while (count >= 32)
+    {
+      uint_fast32_t old = *bw;
+
+      nset += __builtin_popcount (old);
+      *bw = 0;
+      bw++;
+      count -= 32;
+    }
+
+  /* Tail word: low COUNT bits. */
+  if (count)
+    {
+      uint_fast32_t mask = (1U << count) - 1U;
+      uint_fast32_t old = *bw;
+      uint_fast32_t cleared = old & mask;
+
+      nset += __builtin_popcount (cleared);
+      *bw = old & ~mask;
+    }
+
+  return nset;
 }
 #endif /* Use extern inlines.  */
 

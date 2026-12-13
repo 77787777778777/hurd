@@ -121,16 +121,86 @@ rsv_map_ready (unsigned long block_group)
   return overlay_ready (&rsv_maps, &rsv_counts, block_group);
 }
 
-/* Mark bit BIT of group BLOCK_GROUP busy.  busy_map_ready must have
-   succeeded for the group.  */
-static void
-mark_busy (unsigned long block_group, unsigned long bit)
+/* Clear COUNT bits starting at BIT in BH (the block bitmap) and
+   mark exactly the cleared bits busy in group BLOCK_GROUP's busy
+   map, word by word.  Returns how many bits were set (cleared).
+   Marking only the cleared bits -- not the whole range -- matters:
+   bits that were already free (a double-free) must not become
+   busy, or the allocator would hand them out again only after the
+   journal release, hiding the corruption.  busy_map_ready must
+   have succeeded when HOLD is set; when HOLD is clear the busy map
+   is untouched and this is a plain range clear. */
+static unsigned long
+clear_range_and_mark_busy (unsigned long block_group, unsigned long bit,
+			   unsigned long count, unsigned char *bh, int hold)
 {
-  if (!set_bit (bit, busy_maps[block_group]))
+  uint32_t *bw = (uint32_t *) bh + (bit >> 5);
+  uint32_t *busy = hold ? (uint32_t *) busy_maps[block_group] + (bit >> 5)
+			: NULL;
+  unsigned long nset = 0;
+  unsigned start_bit = bit & 31;
+
+  if (!count)
+    return 0;
+
+  {
+    unsigned long head = count < (32 - start_bit) ? count : (32 - start_bit);
+    uint_fast32_t mask = (head == 32 ? 0xffffffffU
+				    : ((1U << head) - 1U) << start_bit);
+    uint_fast32_t cleared = *bw & mask;
+
+    nset += __builtin_popcount (cleared);
+    *bw &= ~mask;
+    if (busy)
+      {
+	unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	*busy |= cleared;
+	busy_counts[block_group] += newly;
+	busy_total += newly;
+      }
+    count -= head;
+    if (!count)
+      return nset;
+    bw++;
+    if (busy)
+      busy++;
+  }
+
+  while (count >= 32)
     {
-      busy_counts[block_group]++;
-      busy_total++;
+      uint_fast32_t cleared = *bw;
+
+      nset += __builtin_popcount (cleared);
+      *bw = 0;
+      if (busy)
+	{
+	  unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	  *busy |= cleared;
+	  busy_counts[block_group] += newly;
+	  busy_total += newly;
+	  busy++;
+	}
+      bw++;
+      count -= 32;
     }
+
+  if (count)
+    {
+      uint_fast32_t mask = (1U << count) - 1U;
+      uint_fast32_t cleared = *bw & mask;
+
+      nset += __builtin_popcount (cleared);
+      *bw &= ~mask;
+      if (busy)
+	{
+	  unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	  *busy |= cleared;
+	  busy_counts[block_group] += newly;
+	  busy_total += newly;
+	}
+    }
+
+  return nset;
 }
 
 /* Reserve bit BIT of group BLOCK_GROUP.  rsv_map_ready must have
@@ -170,21 +240,33 @@ unreserve (unsigned long block_group, unsigned long bit)
     }
 }
 
-/* Drop the reservation of COUNT blocks starting at BLOCK, all in one
-   group.  Bits that another node's allocation already cleared are
-   skipped.  */
+/* Drop the reservation of COUNT blocks starting at BLOCK, which may
+   span block groups.  Bits that another node's allocation already
+   cleared are skipped.  */
 static void
 unreserve_blocks (block_t block, unsigned long count)
 {
-  unsigned long block_group =
-    (block - le32toh (sblock->s_first_data_block)) /
-    le32toh (sblock->s_blocks_per_group);
-  unsigned long bit =
-    (block - le32toh (sblock->s_first_data_block)) %
-    le32toh (sblock->s_blocks_per_group);
+  while (count > 0)
+    {
+      unsigned long block_group =
+	(block - le32toh (sblock->s_first_data_block)) /
+	le32toh (sblock->s_blocks_per_group);
+      unsigned long bit =
+	(block - le32toh (sblock->s_first_data_block)) %
+	le32toh (sblock->s_blocks_per_group);
+      unsigned long per_group = le32toh (sblock->s_blocks_per_group) - bit;
+      unsigned long run = count < per_group ? count : per_group;
 
-  for (; count > 0; bit++, count--)
-    unreserve (block_group, bit);
+      if (rsv_maps && rsv_maps[block_group])
+	{
+	  unsigned long cleared =
+	    count_bits_and_clear_range (bit, run, rsv_maps[block_group]);
+	  rsv_counts[block_group] -= cleared;
+	  rsv_total -= cleared;
+	}
+      block += run;
+      count -= run;
+    }
 }
 
 void
@@ -237,7 +319,7 @@ ext2_release_busy_blocks (block_t block, unsigned long count)
 {
   pthread_mutex_lock (&global_lock);
   if (busy_maps)
-    for (; count > 0; block++, count--)
+    while (count > 0)
       {
 	unsigned long block_group =
 	  (block - le32toh (sblock->s_first_data_block)) /
@@ -245,13 +327,18 @@ ext2_release_busy_blocks (block_t block, unsigned long count)
 	unsigned long bit =
 	  (block - le32toh (sblock->s_first_data_block)) %
 	  le32toh (sblock->s_blocks_per_group);
+	unsigned long per_group = le32toh (sblock->s_blocks_per_group) - bit;
+	unsigned long run = count < per_group ? count : per_group;
 
-	if (busy_maps[block_group]
-	    && clear_bit (bit, busy_maps[block_group]))
+	if (busy_maps[block_group])
 	  {
-	    busy_counts[block_group]--;
-	    busy_total--;
+	    unsigned long cleared =
+	      count_bits_and_clear_range (bit, run, busy_maps[block_group]);
+	    busy_counts[block_group] -= cleared;
+	    busy_total -= cleared;
 	  }
+	block += run;
+	count -= run;
       }
   pthread_mutex_unlock (&global_lock);
 }
@@ -278,7 +365,6 @@ ext2_free_blocks (block_t block, unsigned long count)
   unsigned char *bh;
   unsigned long block_group;
   unsigned long bit;
-  unsigned long i;
   struct ext2_group_desc *gdp;
   diskfs_transaction_t *txn;
 
@@ -350,20 +436,22 @@ ext2_free_blocks (block_t block, unsigned long count)
 	ext2_warning ("no memory to keep freed blocks busy; leaving "
 		      "blocks %u[%lu] allocated", block, gcount);
       else
-	for (i = 0; i < gcount; i++)
-	  {
-	    if (!clear_bit (bit + i, bh))
-	      ext2_warning ("bit already cleared for block %lu", block + i);
-	    else
-	      {
-		gdp->bg_free_blocks_count =
-		  htole16 (le16toh (gdp->bg_free_blocks_count) + 1);
-		sblock->s_free_blocks_count =
-		  htole32 (le32toh (sblock->s_free_blocks_count) + 1);
-		if (hold)
-		  mark_busy (block_group, bit + i);
-	      }
-	  }
+	{
+	  /* Word-parallel clear: one pass over the range, then a
+	     single counter update.  Only warn (once) if the range was
+	     not fully set, matching the old per-bit warning's cases
+	     without a warning per block. */
+	  unsigned long cleared =
+	    clear_range_and_mark_busy (block_group, bit, gcount, bh, hold);
+	  if (cleared != gcount)
+	    ext2_warning ("some blocks already free in block %u[%lu] "
+			  "(%lu of %lu were allocated)",
+			  block, gcount, cleared, gcount);
+	  gdp->bg_free_blocks_count =
+	    htole16 (le16toh (gdp->bg_free_blocks_count) + cleared);
+	  sblock->s_free_blocks_count =
+	    htole32 (le32toh (sblock->s_free_blocks_count) + cleared);
+	}
 
       record_global_poke (bh);
       disk_cache_block_ref_ptr (gdp);

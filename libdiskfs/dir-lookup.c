@@ -205,10 +205,10 @@ try_lookup (struct protid *dircred,
 	      err = diskfs_create_node (dnp, filename, mode, &np, dircred, ds);
 	      if (diskfs_synchronous)
 		{
-		  diskfs_file_update (dnp, 1);
+		  diskfs_note_update_error (&err, dnp, 1);
 		  /* A failed create leaves no node.  */
 		  if (!err)
-		    diskfs_file_update (np, 1);
+		    diskfs_note_update_error (&err, np, 1);
 		}
 	      newnode = 1;
 	    }

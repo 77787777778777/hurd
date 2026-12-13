@@ -1032,9 +1032,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	}
     }
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 /* Following a lookup call for REMOVE, this removes the link from the
@@ -1083,9 +1081,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
       && diskfs_node_disknode (dp)->dirents[ds->idx] != -1)
     diskfs_node_disknode (dp)->dirents[ds->idx]--;
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 
@@ -1122,9 +1118,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   if (err)
     return err;
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 /* Tell if DP is an empty directory (has only "." and ".." entries).

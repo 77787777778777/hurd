@@ -231,6 +231,19 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
       err = herr_;							\
   } while (0)
 
+/* Fold a diskfs_file_update_error failure into ERR, keeping
+   the first error seen: a primary error (a failed lookup,
+   rename step, or write) is never masked by a secondary
+   writeback failure, and a deferred sync error never masks
+   a later one.  WAIT is passed through (usually
+   diskfs_synchronous, or 1 for a mandatory writeback). */
+static inline void
+diskfs_note_update_error (error_t *errp, struct node *np, int wait)
+{
+  if (!*errp)
+    *errp = diskfs_file_update_error (np, wait);
+}
+
 /* Bits that are turned off after open */
 #define OPENONLY_STATE_MODES \
   (O_CREAT|O_EXCL|O_NOLINK|O_NOTRANS|O_NONBLOCK|O_EXLOCK|O_SHLOCK)

@@ -692,9 +692,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 
   dirstat_unmap (ds);
 
-  diskfs_file_update (dp, 1);
-
-  return 0;
+  return diskfs_file_update_error (dp, 1);
 }
 
 /* Following a lookup call for REMOVE, this removes the link from the
@@ -720,9 +718,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 
   dirstat_unmap (ds);
 
-  diskfs_file_update (dp, 1);
-
-  return 0;
+  return diskfs_file_update_error (dp, 1);
 }
 
 /* Following a lookup call for RENAME, this changes the inode number
@@ -777,9 +773,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   dirstat_unmap (ds);
 
   dp->dn_set_mtime = 1;
-  diskfs_file_update (dp, 1);
-
-  return 0;
+  return diskfs_file_update_error (dp, 1);
 }
 
 /* Tell if DP is an empty directory (has only "." and ".." entries).

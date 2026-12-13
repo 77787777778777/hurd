@@ -104,7 +104,7 @@ diskfs_S_io_write (struct protid *cred,
     cred->po->filepointer += nwritten;
 
   if (!err && should_sync)
-    diskfs_file_update (np, should_sync);
+    err = diskfs_file_update_error (np, should_sync);
 
   if (!err && np->filemod_reqs)
     diskfs_notice_filechange (np, FILE_CHANGED_WRITE, off, off + nwritten);

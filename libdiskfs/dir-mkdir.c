@@ -71,9 +71,12 @@ try_mkdir (struct protid *dircred,
 
   error = diskfs_create_node (dnp, name, mode, &np, dircred, ds);
 
-  diskfs_file_update (dnp, diskfs_synchronous);
+  /* Report writeback failures.  On failure the new node stays
+     linked (like a failed create elsewhere): the caller is told,
+     but there is no unlink rollback here. */
+  diskfs_note_update_error (&error, dnp, diskfs_synchronous);
   if (!error && np)
-    diskfs_file_update (np, diskfs_synchronous);
+    diskfs_note_update_error (&error, np, diskfs_synchronous);
 
   if (!error)
     diskfs_nput (np);

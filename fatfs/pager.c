@@ -674,11 +674,13 @@ diskfs_grow (struct node *node, loff_t size, struct protid *cred)
 }
 
 /* This syncs a single file (NODE) to disk.  Wait for all I/O to
-   complete if WAIT is set.  NODE->lock must be held.  */
-void
-diskfs_file_update (struct node *node, int wait)
+   complete if WAIT is set.  NODE->lock must be held.  Returns
+   the pager sync error, or 0. */
+error_t
+diskfs_file_update_error (struct node *node, int wait)
 {
   struct pager *pager;
+  error_t err = 0;
 
   pthread_spin_lock (&node_to_page_lock);
   pager = node->dn->pager;
@@ -688,11 +690,19 @@ diskfs_file_update (struct node *node, int wait)
 
   if (pager)
     {
-      pager_sync (pager, wait);
+      err = pager_sync (pager, wait);
       ports_port_deref (pager);
     }
 
   diskfs_node_update (node, wait);
+  return err;
+}
+
+/* Compatibility shim for the historical void entry point. */
+void
+diskfs_file_update (struct node *node, int wait)
+{
+  diskfs_file_update_error (node, wait);
 }
 
 /* Invalidate any pager data associated with NODE.  */

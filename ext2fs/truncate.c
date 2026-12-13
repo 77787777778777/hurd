@@ -362,7 +362,9 @@ diskfs_truncate (struct node *node, off_t length)
       diskfs_node_rdwr (node, (void *)zeroblock, length, block_size - offset,
 			1, 0, 0);
       /* Make sure that really happens to avoid leaks.  */
-      diskfs_file_update (node, 1);
+      err = diskfs_file_update_error (node, 1);
+      if (err)
+	return err;
     }
 
   force_delayed_copies (node, length);

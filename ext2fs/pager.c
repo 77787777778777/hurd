@@ -1215,60 +1215,78 @@ disk_cache_init (void)
   disk_cache_initialized = 1;
 }
 
+/* Return unused in-core pages so their slots become reusable.
+   Called with no locks held.  Order matters: pokes hold the only
+   references keeping dirty metadata blocks out of the free list, so
+   sync the pokel first.  Then hand back everything from the first
+   non-fixed slot in one RPC (the old code paid one RPC per
+   contiguous run, plus a touch-all sweep that faulted evicted pages
+   back in just to learn they were gone; DC_INCORE tracking already
+   says which slots are reusable, and the caller re-checks the free
+   list after the evictions this provokes).
+
+   Progress is not guaranteed: a lost eviction notification leaves a
+   slot DC_INCORE for good, and the return fails while the pager is
+   not NORMAL.  Retrying with no sleep would spin under global_lock,
+   so failed returns sleep at once and repeated no-progress rounds
+   count up in disk_cache_starve_rounds (reset on a successful pop)
+   and sleep every few rounds. */
+static int disk_cache_starve_rounds;
 static void
 disk_cache_return_unused (void)
 {
-  int index;
-
-  /* XXX: Touch all pages.  It seems that sometimes GNU Mach "forgets"
-     to notify us about evicted pages.  Disk cache must be
-     unlocked.  */
-  for (vm_offset_t i = 0; i < disk_cache_size; i += vm_page_size)
-    *(volatile char *)(disk_cache + i);
-
-  /* Release some references to cached blocks.  */
-  pokel_sync_or_release (&global_pokel, 1);
-
-  /* Return unused pages that are in core.  */
-  int pending_begin = -1, pending_end = -1;
   pthread_mutex_lock (&disk_cache_lock);
-  for (index = 0; index < disk_cache_blocks; index++)
-    if (! (disk_cache_info[index].flags & (DC_DONT_REUSE & ~DC_INCORE))
-	&& ! disk_cache_info[index].ref_count)
-      {
-	ext2_debug ("return %u -> %d",
-		    disk_cache_info[index].block, index);
-	if (index != pending_end)
-	  {
-	    /* Return previous region, if there is such, ... */
-	    if (pending_end >= 0)
-	      {
-		pthread_mutex_unlock (&disk_cache_lock);
-		pager_return_some (diskfs_disk_pager,
-				   pending_begin * vm_page_size,
-				   (pending_end - pending_begin)
-				   * vm_page_size, 1);
-		pthread_mutex_lock (&disk_cache_lock);
-	      }
-	    /* ... and start new region.  */
-	    pending_begin = index;
-	  }
-	pending_end = index + 1;
-      }
-
+  int any_incore = 0;
+  int fixed_end_index = group_desc_block_end;
+  for (int index = 0; index < disk_cache_blocks; index++)
+    {
+      /* Slots below group_desc_block_end are the DC_FIXED
+	 superblock/group-descriptor slots mapped by disk_cache_init;
+	 the whole-cache return below must not include them.  */
+      assert_backtrace ((index < fixed_end_index)
+			== !!(disk_cache_info[index].flags & DC_FIXED));
+      if ((disk_cache_info[index].flags & DC_INCORE)
+	  && ! disk_cache_info[index].ref_count)
+	{
+	  any_incore = 1;
+	  break;
+	}
+    }
   pthread_mutex_unlock (&disk_cache_lock);
 
-  /* Return last region, if there is such.   */
-  if (pending_end >= 0)
-    pager_return_some (diskfs_disk_pager,
-		       pending_begin * vm_page_size,
-		       (pending_end - pending_begin) * vm_page_size,
-		       1);
-  else
+  /* Release poke references first so dirty blocks join the free
+     list; in the starving case this is the only way slots free up,
+     so sync and give holders a moment before the caller retries. */
+  pokel_sync_or_release (&global_pokel, 1);
+
+  if (!any_incore)
     {
       ext2_debug ("ext2fs: disk cache is starving\n");
+      sleep (1);
+      return;
+    }
 
-      /* Give it some time.  This should happen rarely.  */
+  vm_offset_t fixed_end = (vm_offset_t) group_desc_block_end
+    << log2_block_size;
+  if (fixed_end >= disk_cache_size)
+    {
+      sleep (1);
+      return;
+    }
+
+  error_t err = pager_return_some (diskfs_disk_pager, fixed_end,
+				    disk_cache_size - fixed_end, 1);
+  if (err)
+    {
+      ext2_debug ("ext2fs: disk cache return failed: %s\n",
+		  strerror (err));
+      sleep (1);
+      return;
+    }
+
+  if (++disk_cache_starve_rounds >= 4)
+    {
+      disk_cache_starve_rounds = 0;
       sleep (1);
     }
 }
@@ -1372,7 +1390,8 @@ retry_ref:
       goto retry_ref;
     }
 
-  /* Suitable place is found.  */
+  /* Suitable place is found: starvation rounds are over. */
+  disk_cache_starve_rounds = 0;
   index = info - disk_cache_info;
 
   /* Calculate pointer to data.  */

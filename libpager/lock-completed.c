@@ -37,9 +37,11 @@ _pager_S_memory_object_lock_completed (struct pager *p,
 
   pthread_mutex_lock (&p->interlock);
 
+  /* Stale completion for a dead incarnation (takeover, see
+     data-return.c): decrementing the successor's counters would
+     corrupt its waits, so drop silently. */
   if (control != p->memobjcntl)
     {
-      printf ("lock_completed: bad control port\n");
       err = EPERM;
       goto out;
     }

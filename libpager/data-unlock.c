@@ -34,33 +34,40 @@ _pager_S_memory_object_data_unlock (struct pager *p,
       || p->port.class != _pager_class)
     return EOPNOTSUPP;
 
-  if (p->pager_state != NORMAL)
-    {
-      printf ("pager in wrong state for unlock\n");
-      goto out;
-    }
+  /* As in data-request.c: validate locked, then hold noterm
+     across the callback and pagemap mark so a takeover cannot
+     free the pagemap under us. */
+  pthread_mutex_lock (&p->interlock);
 
-  if (control != p->memobjcntl)
-    {
-      printf ("incg data unlock: wrong control port\n");
-      goto out;
-    }
+  /* Stale unlock for a dead incarnation (takeover, see
+     data-return.c): drop silently.  */
+  if (p->pager_state != NORMAL || control != p->memobjcntl)
+    goto release_out;
+  _pager_block_termination (p);
   /* The only thing we ever block is writes */
   if ((access & VM_PROT_WRITE) == 0)
     {
       printf ("incg data unlock: not unlock writes\n");
-      goto out;
+      goto allow_release_out;
     }
   if (offset % __vm_page_size)
     {
       printf ("incg data unlock: misaligned request\n");
-      goto out;
+      goto allow_release_out;
     }
   if (length != __vm_page_size)
     {
-      printf ("incg data unlock: bad length size %lu\n", (unsigned long)length);
-      goto out;
+      printf ("incg data unlock: bad length size %lu\n",
+		(unsigned long)length);
+      goto allow_release_out;
     }
+
+  /* Run the callback and the lock request unlocked, as in
+     data-request.c: noterm still pins the pagemap, so a takeover
+     cannot free it under the mark below, and neither operation
+     may sleep or RPC while holding interlock.  _pager_lock_object
+     takes interlock itself, so calling it locked self-deadlocks. */
+  pthread_mutex_unlock (&p->interlock);
 
   err = pager_unlock_page (p->upi, offset);
 
@@ -74,8 +81,16 @@ _pager_S_memory_object_data_unlock (struct pager *p,
 	 to issue an error.  */
       _pager_lock_object (p, offset, length, MEMORY_OBJECT_RETURN_NONE, 1,
 			  VM_PROT_WRITE, 0);
+      pthread_mutex_lock (&p->interlock);
       _pager_mark_next_request_error (p, offset, length, err);
+      _pager_allow_termination (p);
+      pthread_mutex_unlock (&p->interlock);
+      return 0;
     }
- out:
+  pthread_mutex_lock (&p->interlock);
+ allow_release_out:
+  _pager_allow_termination (p);
+ release_out:
+  pthread_mutex_unlock (&p->interlock);
   return 0;
 }

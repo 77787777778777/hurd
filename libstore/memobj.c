@@ -122,12 +122,35 @@ memobj_memcpy (memory_object_t memobj,
 	  err = vm_map (mach_task_self (), &window, windowsize, 0, 1,
 			memobj, offset - pageoff, 0,
 			prot, prot, VM_INHERIT_NONE);
+	  /* Map exhaustion is ENOMEM and bad mapping arguments
+	     are EIO, as in pager_memcpy; other codes keep their
+	     value.  hurd_catch_signal discards copy's return, so
+	     ERR carries the result to memobj_memcpy's caller.  */
+	  if (err == KERN_NO_SPACE || err == KERN_RESOURCE_SHORTAGE)
+	    err = ENOMEM;
+	  else if (err == KERN_INVALID_ADDRESS
+		   || err == KERN_PROTECTION_FAILURE
+		   || err == KERN_INVALID_ARGUMENT)
+	    err = EIO;
 	  if (err)
-	    return 0;
+	    return err;
 
-	  /* Realign the fault preemptor for the new mapping window.  */
-	  preemptor->first = window;
-	  preemptor->last = window + windowsize;
+	  /* Realign the fault preemptor for the new mapping
+	     window.  Cover the caller's OTHER buffer too (the
+	     union interval, as in pager_memcpy): faults there
+	     (a bad or concurrently unmapped caller buffer)
+	     must fail this copy with EIO via fault() below,
+	     not kill the caller (storeio, boot) with an
+	     uncaught SIGSEGV.  Addresses in the gap between
+	     the two ranges fault the same way.  */
+	  {
+	    unsigned long wlo = window, whi = window + windowsize;
+	    unsigned long olo = (unsigned long) other;
+	    unsigned long ocnt = windowsize - pageoff;
+	    unsigned long ohi = ocnt > ~0UL - olo ? ~0UL : olo + ocnt;
+	    preemptor->first = wlo < olo ? wlo : olo;
+	    preemptor->last = whi > ohi ? whi : ohi;
+	  }
 	  __sync_synchronize();
 
 	  if (prot == VM_PROT_READ)
@@ -152,7 +175,20 @@ memobj_memcpy (memory_object_t memobj,
 	 pageoff; clamp to the window and to what remains so a
 	 stray sigcode cannot underflow to_copy.  Signal context:
 	 memobj_fault_log, since error() takes malloc/stdio locks
-	 the faulting thread may hold. */
+	 the faulting thread may hold.  A fault outside the
+	 window (on the OTHER buffer, or in the gap the union
+	 preemptor spans) copied nothing this window: fail
+	 EIO without touching to_copy.  The !window arm covers
+	 a fault before the first vm_map (no window mapped).  */
+      if (!window
+	  || sigcode < (long int) window
+	  || sigcode >= (long int) (window + windowsize))
+	{
+	  if (scp->sc_error != EKERN_MEMORY_ERROR)
+	    memobj_fault_log (sigcode, scp->sc_error);
+	  err = EIO;
+	  siglongjmp (buf, 1);
+	}
       size_t inwindow = sigcode - window;
       size_t copied = inwindow > pageoff ? inwindow - pageoff : 0;
 

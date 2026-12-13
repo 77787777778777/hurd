@@ -190,9 +190,9 @@ unreserve_blocks (block_t block, unsigned long count)
 void
 ext2_unreserve_blocks (block_t block, unsigned long count)
 {
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   unreserve_blocks (block, count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }
 
 /* Returns the free blocks of group BLOCK_GROUP that ext2_new_block can
@@ -235,7 +235,7 @@ search_map (unsigned long block_group, unsigned char *bh, int steal)
 void
 ext2_release_busy_blocks (block_t block, unsigned long count)
 {
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   if (busy_maps)
     for (; count > 0; block++, count--)
       {
@@ -253,7 +253,7 @@ ext2_release_busy_blocks (block_t block, unsigned long count)
 	    busy_total--;
 	  }
       }
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }
 
 unsigned long
@@ -261,9 +261,9 @@ ext2_free_blocks_now (void)
 {
   unsigned long free;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   free = le32toh (sblock->s_free_blocks_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   return free;
 }
 
@@ -288,14 +288,14 @@ ext2_free_blocks (block_t block, unsigned long count)
 
   txn = journal_thread_transaction ();
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   if (block < le32toh (sblock->s_first_data_block) ||
       (block + count) > le32toh (sblock->s_blocks_count))
     {
       ext2_error ("freeing blocks not in datazone - "
 		  "block = %u, count = %lu", block, count);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return;
     }
 
@@ -323,15 +323,14 @@ ext2_free_blocks (block_t block, unsigned long count)
 		      block, count);
 	}
       gdp = group_desc (block_group);
-      /* XXX TODO: The journal is called here under global_lock, a spin
-	 lock: journal_get_write_access, and journal_mark_dirty through
+      /* The journal is called here under global_lock:
+	 journal_get_write_access, and journal_mark_dirty through
 	 record_global_poke, take the journal mutex and can allocate.  The
 	 journal never takes global_lock, so this cannot deadlock, but a
-	 thread that blocks here stalls every thread spinning on
+	 thread that blocks here stalls every thread waiting on
 	 global_lock.  Reserving before the lock is not enough, since the
-	 record_global_poke calls also run under it.  Make global_lock a
-	 mutex.  The same applies in ext2_new_block, diskfs_free_node and
-	 ext2_alloc_inode.  */
+	 record_global_poke calls also run under it.  The same applies in
+	 ext2_new_block, diskfs_free_node and ext2_alloc_inode.  */
       journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
       journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
       bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
@@ -376,7 +375,7 @@ ext2_free_blocks (block_t block, unsigned long count)
 
   sblock_dirty = 1;
 
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 
   alloc_sync (0);
 }
@@ -414,7 +413,7 @@ ext2_new_block (block_t goal,
   static int goal_hits = 0, goal_attempts = 0;
 #endif
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
 #ifdef XXX /* Auth check to use reserved blocks  */
   if (le32toh (sblock->s_free_blocks_count) <= le32toh (sblock->s_r_blocks_count) &&
@@ -422,7 +421,7 @@ ext2_new_block (block_t goal,
        (sb->u.ext2_sb.s_resgid == 0 ||
 	!in_group_p (sb->u.ext2_sb.s_resgid))))
     {
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return 0;
     }
 #endif
@@ -569,7 +568,7 @@ repeat:
     {
       unsigned long busy = busy_total;
 
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       /* The free space can be busy until the transaction committing now
 	 finishes.
 
@@ -584,7 +583,7 @@ repeat:
 	 next commit.  */
       if (busy > 0 && journal_wait_freed_blocks (txn))
 	{
-	  pthread_spin_lock (&global_lock);
+	  pthread_mutex_lock (&global_lock);
 	  goto repeat;
 	}
       return 0;
@@ -603,7 +602,7 @@ repeat:
     {
       disk_cache_block_deref (bh);
       ext2_error ("free blocks count corrupted for block group %d", i);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return 0;
     }
 
@@ -618,7 +617,7 @@ search_back:
 
 got_block:
   assert_backtrace (bh != NULL);
-  /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+  /* Called under global_lock; see ext2_free_blocks.  */
   journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
   journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
 
@@ -697,7 +696,7 @@ got_block:
 
  sync_out:
   assert_backtrace (bh == NULL);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   alloc_sync (0);
 
   /* Trap trying to allocate superblock, block group descriptor table, or beyond the end */
@@ -716,7 +715,7 @@ ext2_count_free_blocks (void)
   struct ext2_group_desc *gdp;
   int i;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   desc_count = 0;
   bitmap_count = 0;
@@ -736,7 +735,7 @@ ext2_count_free_blocks (void)
   printf ("ext2_count_free_blocks: stored = %u, computed = %lu, %lu",
 	  le32toh (sblock->s_free_blocks_count),
 	  desc_count, bitmap_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   return bitmap_count;
 #else
   return le32toh (sblock->s_free_blocks_count);
@@ -759,7 +758,7 @@ ext2_check_blocks_bitmap (void)
   struct ext2_group_desc *gdp;
   int i, j;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   bitmap_count = 0;
   gdp = NULL;
@@ -825,5 +824,5 @@ ext2_check_blocks_bitmap (void)
     ext2_error ("wrong free blocks count in super block,"
 		" stored = %lu, counted = %lu",
 		(unsigned long) le32toh (sblock->s_free_blocks_count), bitmap_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }

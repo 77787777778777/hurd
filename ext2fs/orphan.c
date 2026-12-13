@@ -202,11 +202,11 @@ diskfs_orphan_add (struct node *np)
       /* Reserve the inode block in the journal */
       journal_get_write_access (txn, boffs_block (bptr_offs (di)));
 
-      pthread_spin_lock (&global_lock);
+      pthread_mutex_lock (&global_lock);
       di->i_dtime = sblock->s_last_orphan;
       sblock->s_last_orphan = htole32 (inum);
       sblock_dirty = 1;
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
 
       di->i_links_count = 0;
 
@@ -280,10 +280,10 @@ diskfs_orphan_del (struct node *np)
     {
       if (ext2_journal)
 	{
-	  pthread_spin_lock (&global_lock);
+	  pthread_mutex_lock (&global_lock);
 	  sblock->s_last_orphan = htole32 (my_next);
 	  sblock_dirty = 1;
-	  pthread_spin_unlock (&global_lock);
+	  pthread_mutex_unlock (&global_lock);
 
 	  update_super = 1;
 	}
@@ -376,10 +376,10 @@ ext2_recover_orphan_list (void)
 	  ext2_warning ("corrupt or cyclic orphan list (inode %lu); "
 			"aborting recovery", (unsigned long) inum);
 	  /* Break the chain so we don't re-walk garbage on every mount.  */
-	  pthread_spin_lock (&global_lock);
+	  pthread_mutex_lock (&global_lock);
 	  sblock->s_last_orphan = 0;
 	  sblock_dirty = 1;
-	  pthread_spin_unlock (&global_lock);
+	  pthread_mutex_unlock (&global_lock);
 	  break;
 	}
 

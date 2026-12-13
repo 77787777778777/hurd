@@ -599,6 +599,14 @@ void diskfs_journal_shutdown (void);
    definition returns 0.  */
 int diskfs_journal_should_retry_alloc (int *retries);
 
+/* Give up a directory block reserved for an edit that
+   faulted before hand-over to the journal (see
+   diskfs_catch_hard in priv.h).  The default does
+   nothing; a journaling filesystem releases the calling
+   thread's outstanding reservation, if any.  Called only
+   on the caught-fault path, with no journal lock held.  */
+void diskfs_journal_abandon_dirblock (void);
+
 /* Orphan Inode List hooks.
    These are called by libdiskfs when a file is unlinked (nlink drops to
    0) but still held open, and when the inode is finally freed.

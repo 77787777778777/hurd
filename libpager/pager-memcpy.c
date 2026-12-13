@@ -115,6 +115,8 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 	  window = 0;
 	  err = vm_map (mach_task_self (), &window, window_size, 0, 1,
 			memobj, offset, 0, prot, prot, VM_INHERIT_NONE);
+	  if (err == KERN_NO_SPACE || err == KERN_RESOURCE_SHORTAGE)
+	    err = ENOMEM;
 	  if (err)
 	    return err;
 
@@ -148,8 +150,22 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 		   page < offset + window_size && perr == 0;
 		   page += vm_page_size)
 		perr = pager_get_error (pager, page);
-	      if (perr)
-		err = perr;
+	      err = perr ? perr : EIO;
+	    }
+	  else if (err)
+	    /* Faults in the kernel copy deliver no signal.
+	       Bad OTHER is a caller error: EIO, like the
+	       memcpy path.  Map exhaustion is ENOMEM, not a
+	       raw Mach code.  Other map errors keep their
+	       value.  */
+	    {
+	      if (err == KERN_INVALID_ADDRESS
+		  || err == KERN_PROTECTION_FAILURE
+		  || err == KERN_INVALID_ARGUMENT)
+		err = EIO;
+	      else if (err == KERN_NO_SPACE
+		       || err == KERN_RESOURCE_SHORTAGE)
+		err = ENOMEM;
 	    }
 
 	  if (err)
@@ -188,12 +204,24 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 	      err = vm_map (mach_task_self (), &window, window_size, 0, 1,
 			    memobj, offset - pageoff, 0,
 			    prot, prot, VM_INHERIT_NONE);
+	      if (err == KERN_NO_SPACE || err == KERN_RESOURCE_SHORTAGE)
+		err = ENOMEM;
 	      if (err)
 		return err;
 
-	      /* Realign the fault preemptor for the new mapping window.  */
-	      preemptor->first = window;
-	      preemptor->last = window + window_size;
+	      /* Cover OTHER too (union interval): a bad or
+		 unmapped caller buffer must fail with EIO via
+		 fault(), not kill the translator.  Gap faults
+		 get the same answer.  vm_copy has no preemptor;
+		 bad OTHER there is a kernel copy error.  */
+	      {
+		unsigned long wlo = window, whi = window + window_size;
+		unsigned long olo = (unsigned long) other;
+		unsigned long ohi = copy_count > ~0UL - olo
+		  ? ~0UL : olo + copy_count;
+		preemptor->first = wlo < olo ? wlo : olo;
+		preemptor->last = whi > ohi ? whi : ohi;
+	      }
 	      __sync_synchronize();
 
 	      if (prot == VM_PROT_READ)
@@ -246,15 +274,40 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
   jmp_buf buf;
   void fault (int signo, long int sigcode, struct sigcontext *scp)
     {
-      /* The signal preemptor only fires for addresses inside the mapping
-	 window installed by do_memcpy, and sigcode is the faulting address
-	 within it.  The window is mapped at offset - pageoff and the copy
-	 starts at window + pageoff, so the bytes copied before the fault
-	 are sigcode - window - pageoff; the pager error is recorded at
-	 the object offset of the faulting page, offset + that count.
-	 Clamp the count to the window and to the bytes still to copy so
-	 a stray sigcode cannot corrupt the caller-visible *SIZE
+      /* The signal preemptor fires for addresses inside the
+	 union of the mapping window installed by do_memcpy and
+	 the caller's OTHER buffer; sigcode is the faulting
+	 address.  The window is mapped at offset - pageoff and
+	 the copy starts at window + pageoff, so the bytes
+	 copied before the fault are sigcode - window - pageoff;
+	 the pager error is recorded at the object offset of the
+	 faulting page, offset + that count.  Clamp the count to
+	 the window and to the bytes still to copy so a stray
+	 sigcode cannot corrupt the caller-visible *SIZE
 	 accounting (or underflow n). */
+      /* Outside-window faults (OTHER or union gap) are not
+	 pagein failures: fail this window with EIO (earlier
+	 windows stay copied).  Peek first so a recorded pager
+	 error (ENOSPC) is not masked.  Deallocating may flush
+	 bytes already copied into the window.  The !window arm
+	 covers a fault before the first vm_map: nothing mapped
+	 yet, so nothing to deallocate.  */
+      if (!window
+	  || sigcode < (long int) window
+	  || sigcode >= (long int) (window + window_size))
+	{
+	  err = pager_peek_error (pager, offset);
+	  if (!err)
+	    {
+	      if (scp->sc_error != EKERN_MEMORY_ERROR)
+		pager_fault_log ("pager_memcpy", sigcode,
+				 scp->sc_error, 0);
+	      err = EIO;
+	    }
+	  if (window)
+	    vm_deallocate (mach_task_self (), window, window_size);
+	  siglongjmp (buf, 1);
+	}
       size_t inwindow = sigcode - window;
       size_t copied = inwindow > pageoff ? inwindow - pageoff : 0;
 

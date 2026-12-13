@@ -22,6 +22,7 @@
 #include <errno.h>
 
 #include "diskfs.h"
+#include "priv.h"
 
 /* Add NP to directory DP under the name NAME.  This will only be
    called after an unsuccessful call to diskfs_lookup of type CREATE
@@ -47,7 +48,8 @@ diskfs_direnter (struct node *dp,
       return ENOENT;
     }
 
-  err = diskfs_direnter_hard (dp, name, np, ds, cred);
+  diskfs_catch_hard (err, diskfs_direnter_hard (dp, name, np,
+						   ds, cred), dp, ds);
   if (err)
     return err;
 

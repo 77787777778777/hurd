@@ -1,5 +1,5 @@
 /* Default version of Journal in libdiskfs.
-   It implements default implementations of 7 functions:
+   It implements default implementations of 8 functions:
      - diskfs_journal_start_transaction
      - diskfs_journal_stop_transaction
      - diskfs_journal_commit_transaction
@@ -7,6 +7,7 @@
      - diskfs_journal_set_sync
      - diskfs_journal_shutdown
      - diskfs_journal_should_retry_alloc
+     - diskfs_journal_abandon_dirblock
 
    diskfs_journal_start_transaction returns NULL,
    diskfs_journal_commit_transaction, diskfs_journal_needs_sync and
@@ -82,4 +83,10 @@ diskfs_journal_should_retry_alloc (int *retries)
 {
   /* Without a journal, no freed block waits for a commit.  */
   return 0;
+}
+
+void __attribute__((weak))
+diskfs_journal_abandon_dirblock (void)
+{
+  /* Without a journal there is no reservation to give up.  */
 }

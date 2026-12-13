@@ -102,6 +102,20 @@ diskfs_null_dirstat (struct dirstat *ds)
   ds->type = LOOKUP;
 }
 
+/* Unmap DS's directory mapping and reset it to the ignored
+   state, so a later drop cannot unmap the same range again
+   and destroy a live mapping that reused the address.
+   Stat, idx and entry are kept: tails below still read
+   them after the unmap.  */
+static void
+dirstat_unmap (struct dirstat *ds)
+{
+  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  ds->mapbuf = 0;
+  ds->mapextent = 0;
+  ds->type = LOOKUP;
+}
+
 /* Report whether ENTRY fits inside the directory block
    [BLOCK, BLOCK + DIRBLKSIZ): rec_len is nonzero and aligned, the
    name fits both the entry and EXT2_NAME_LEN without a NUL, and
@@ -605,7 +619,9 @@ dirblock_mark_dirty (block_t blk, vm_address_t data)
   return err;
 }
 
-/* Give up directory block BLK, which was never edited.  */
+/* Give up directory block BLK, which was never edited (and, from the
+   fault preemptor in libdiskfs, may hold a partial edit that was
+   never marked dirty).  */
 static void
 dirblock_release_access (block_t blk)
 {
@@ -646,7 +662,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
       if (err)
 	{
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
     }
@@ -673,10 +689,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 			(unsigned long) ((vm_address_t) ds->entry
 					   - ds->mapbuf));
 	  dirblock_release_access (blk);
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-	  ds->mapbuf = 0;
-	  ds->mapextent = 0;
-	  ds->type = LOOKUP;
+	  dirstat_unmap (ds);
 	  return EIO;
 	}
 
@@ -699,10 +712,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 			(unsigned long) ((vm_address_t) ds->entry
 					   - ds->mapbuf));
 	  dirblock_release_access (blk);
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-	  ds->mapbuf = 0;
-	  ds->mapextent = 0;
-	  ds->type = LOOKUP;
+	  dirstat_unmap (ds);
 	  return EIO;
 	}
 
@@ -749,10 +759,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 		 as the edited block (and the commit walk asserts
 		 that an awaiting buffer was never given up).  */
 	      dirblock_release_access (blk);
-	      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-	      ds->mapbuf = 0;
-	      ds->mapextent = 0;
-	      ds->type = LOOKUP;
+	      dirstat_unmap (ds);
 	      return EIO;
 	    }
 	  fromoff += fromreclen;
@@ -792,7 +799,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       if ((off_t)(oldsize + DIRBLKSIZ) != (dp->dn_stat.st_size + DIRBLKSIZ))
 	{
 	  /* We can't possibly map the whole directory in.  */
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return EOVERFLOW;
 	}
       while (oldsize + DIRBLKSIZ > dp->allocsize)
@@ -800,7 +807,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	  err = diskfs_grow (dp, oldsize + DIRBLKSIZ, cred);
 	  if (err)
 	    {
-	      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	      dirstat_unmap (ds);
 	      return err;
 	    }
 	}
@@ -808,7 +815,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       err = dirblock_get_write_access (dp, ds->idx, 1, &blk);
       if (err)
 	{
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
 
@@ -819,7 +826,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	  if (err == EKERN_MEMORY_ERROR)
 	    err = ENOSPC;
 	  dirblock_release_access (blk);
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
 
@@ -859,7 +866,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   dp->dn_set_mtime = 1;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
@@ -933,7 +940,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
   err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+      dirstat_unmap (ds);
       return err;
     }
 
@@ -950,7 +957,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
@@ -986,7 +993,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+      dirstat_unmap (ds);
       return err;
     }
 
@@ -995,7 +1002,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
@@ -1056,8 +1063,7 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
   if (ds->type != LOOKUP)
     {
       assert_backtrace (ds->mapbuf);
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-      ds->type = LOOKUP;
+      dirstat_unmap (ds);
     }
   return 0;
 }

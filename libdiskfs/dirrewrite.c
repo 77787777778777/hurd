@@ -21,6 +21,7 @@
 #include <errno.h>
 
 #include "diskfs.h"
+#include "priv.h"
 #include <hurd/hurd_types.h>
 
 /* This will only be called after a successful call to diskfs_lookup
@@ -41,7 +42,8 @@ error_t diskfs_dirrewrite (struct node *dp,
 
   diskfs_purge_lookup_cache (dp, oldnp);
 
-  err = diskfs_dirrewrite_hard (dp, np, ds);
+  diskfs_catch_hard (err, diskfs_dirrewrite_hard (dp, np, ds),
+			   dp, ds);
   if (err)
     return err;
 

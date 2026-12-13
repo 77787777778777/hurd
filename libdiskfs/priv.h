@@ -231,6 +231,34 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
       err = herr_;							\
   } while (0)
 
+/* Run diskfs_dirempty on DP under a fault catch: the walk
+   dereferences a fresh filemap with no preemptor of its own,
+   so a pagein failure must fail safe to non-empty (return 0)
+   instead of killing the caller under the node lock.  The
+   -1 seed survives only when the walk faulted before
+   returning; hurd_catch_signal's return is not trusted under
+   either semantics, so it is ignored here.  A fault mid-walk
+   may leak the implementation's mapping; that is preferable
+   to dying.  Returns diskfs_dirempty's result, or 0 on a
+   caught fault. */
+static inline int
+diskfs_dirempty_catch (struct node *dp, struct protid *cred)
+{
+  int empty = -1;
+  error_t operate (struct hurd_signal_preemptor *pe)
+    {
+      (void) pe;
+      empty = diskfs_dirempty (dp, cred);
+      return 0;
+    }
+  sigset_t mask;
+  sigemptyset (&mask);
+  sigaddset (&mask, SIGSEGV);
+  sigaddset (&mask, SIGBUS);
+  (void) hurd_catch_signal (mask, 0, ~0UL, &operate, SIG_ERR);
+  return empty > 0;
+}
+
 /* Fold a diskfs_file_update_error failure into ERR, keeping
    the first error seen: a primary error (a failed lookup,
    rename step, or write) is never masked by a secondary

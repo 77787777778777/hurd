@@ -24,7 +24,10 @@
 #include <ctype.h>
 #include <string.h>
 #include <dirent.h>
+#include <errno.h>
 #include <hurd/fsys.h>
+#include <hurd/sigpreempt.h>
+#include <signal.h>
 
 #include "fatfs.h"
 #include <libdiskfs/diskfs.h>
@@ -777,7 +780,8 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 }
 
 /* Tell if DP is an empty directory (has only "." and ".." entries).
-   This routine must be called from inside a catch_exception ().  */
+   Callers catch faults on the filemap walk (the disk-image
+   catch does not cover it).  */
 int
 diskfs_dirempty (struct node *dp, struct protid *cred)
 {
@@ -794,7 +798,10 @@ diskfs_dirempty (struct node *dp, struct protid *cred)
   err = vm_map (mach_task_self (), &buf, dp->dn_stat.st_size, 0,
                 1, memobj, 0, 0, VM_PROT_READ, VM_PROT_READ, 0);
   mach_port_deallocate (mach_task_self (), memobj);
-  assert_backtrace (!err);
+  if (err)
+    /* No mapping to walk: fail safe to non-empty
+       rather than dereferencing a null buffer.  */
+    return 0;
 
   diskfs_set_node_atime (dp);
 
@@ -827,8 +834,16 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
 {
   if (ds->type != LOOKUP)
     {
-      assert_backtrace (ds->mapbuf);
-      dirstat_unmap (ds);
+      /* A fault mid-scan can leave ds in CREATE state (room
+	 found) with no mapping saved in it yet, because hard
+	 saves the mapping only on its normal tail.  There is
+	 nothing to unmap then: just reset to the ignored
+	 state.  The scan's own mapping leaks on such a fault,
+	 as with dirempty, which is preferable to aborting.  */
+      if (ds->mapbuf)
+	dirstat_unmap (ds);
+      else
+	ds->type = LOOKUP;
     }
   return 0;
 }
@@ -845,16 +860,19 @@ diskfs_get_directs (struct node *dp,
 		    vm_size_t bufsiz,
 		    int *amt)
 {
-  vm_size_t allocsize;
+  volatile vm_size_t allocsize;
   struct dirrect *ep;
   struct dirent *userp;
   int i;
   char *datap;
   volatile int ouralloc = 0;
+  /* Walk-catch sentinel and completion flag; see below.  */
+  error_t herr = EIO;
+  int completed = 0;
   error_t err;
   vm_prot_t prot = VM_PROT_READ;
   memory_object_t memobj;
-  vm_address_t buf = 0, bufp;
+  volatile vm_address_t buf = 0, bufp;
   vm_size_t buflen = 0;
 
   /* Allocate some space to hold the returned data.  */
@@ -870,11 +888,14 @@ diskfs_get_directs (struct node *dp,
       ouralloc = 1;
     }
 
-  /* Map in the directory contents.  */
+  /* Map the directory; errors go to fail_pre below.  */
   memobj = diskfs_get_filemap (dp, prot);
 
   if (memobj == MACH_PORT_NULL)
-    return errno;
+    {
+      err = errno;
+      goto fail_pre;
+    }
 
   /* We allow extra space in case we have to do an EXTEND.  */
   buflen = round_page (dp->dn_stat.st_size);
@@ -882,10 +903,17 @@ diskfs_get_directs (struct node *dp,
                 &buf, buflen, 0, 1, memobj, 0, 0, prot, prot, 0);
   mach_port_deallocate (mach_task_self (), memobj);
   if (err)
-    return err;
+    goto fail_pre;
 
-  bufp = buf;
-  for (i = 0; i < entry; i ++)
+  /* Catch faults on the filemap walk as EIO instead of
+     dying under the node lock.  herr is seeded so a
+     hurd_catch_signal returning operate's result cannot
+     turn a real error into EIO.  */
+  error_t operate (struct hurd_signal_preemptor *pe)
+    {
+      (void) pe;
+      bufp = buf;
+      for (i = 0; i < entry; i ++)
     {
       /* The root directory in FAT file systems doesn't contain
 	 entries for DOT and DOTDOT, they are special cased below.  */
@@ -897,12 +925,15 @@ diskfs_get_directs (struct node *dp,
       if (bufp >= buf + buflen || (char)ep->name[0] == FAT_DIR_NAME_LAST)
 	{
 	  /* Not that many entries in the directory; return nothing.  */
-	  if (allocsize > *datacnt)
-	    munmap (data, allocsize);
+	  if (ouralloc)
+	    munmap (*data, allocsize);
 	  munmap ((caddr_t) buf, buflen);
+	  buf = 0;
 	  *datacnt = 0;
 	  *amt = 0;
-	  return 0;
+	  herr = 0;
+	  completed = 1;
+	  return herr;
 	}
 
       /* Ignore and skip deleted and label entries (catches also long
@@ -941,7 +972,8 @@ diskfs_get_directs (struct node *dp,
 	  continue;
 	}
 
-      if ((char)ep->name[0] == FAT_DIR_NAME_DELETED || (ep->attribute & FAT_DIR_ATTR_LABEL))
+      if ((char) ep->name[0] == FAT_DIR_NAME_DELETED
+	  || (ep->attribute & FAT_DIR_ATTR_LABEL))
 	{
 	  bufp = bufp + FAT_DIR_REC_LEN;
   	  continue;
@@ -968,8 +1000,8 @@ diskfs_get_directs (struct node *dp,
 			      : (allocsize = vm_page_size * 2)), 1);
 	  if (err)
 	    {
-	      munmap ((caddr_t) buf, buflen);
-	      return err;
+	      herr = err;
+	      return herr;
 	    }
 
 	  memcpy ((void *) newdata, (void *) *data, datap - *data);
@@ -1009,17 +1041,52 @@ diskfs_get_directs (struct node *dp,
       i++;
     }
 
-  /* If we didn't use all the pages of a buffer we allocated, free
-     the excess.  */
-  if (ouralloc
-      && round_page (datap - *data) < round_page (allocsize))
-    munmap ((caddr_t) round_page (datap),
-	    round_page (allocsize) - round_page (datap - *data));
+      /* If we didn't use all the pages of a buffer we allocated, free
+	 the excess.  */
+      if (ouralloc
+	  && round_page (datap - *data) < round_page (allocsize))
+	munmap ((caddr_t) round_page (datap),
+		round_page (allocsize) - round_page (datap - *data));
 
-  munmap ((caddr_t) buf, buflen);
+      /* Unmap here; buf = 0 keeps teardown from repeating.  */
+      munmap ((caddr_t) buf, buflen);
+      buf = 0;
 
-  /* Return.  */
-  *amt = i;
-  *datacnt = datap - *data;
-  return 0;
+      /* Return.  */
+      *amt = i;
+      *datacnt = datap - *data;
+      herr = 0;
+      completed = 1;
+      return herr;
+    }
+  sigset_t mask;
+  sigemptyset (&mask);
+  sigaddset (&mask, SIGSEGV);
+  sigaddset (&mask, SIGBUS);
+  err = hurd_catch_signal (mask, 0, ~0UL, &operate, SIG_ERR);
+  /* err alone cannot tell a fault from a walk error under
+     either hurd_catch_signal return semantics; completed
+     can: it is set only on the walk's own returns, so
+     !completed with err set is a caught fault (herr still
+     at its EIO seed), and a genuine walk EIO completes.  */
+  if (!completed && err)
+    err = EIO;
+  else
+    err = herr;
+  if (err)
+    {
+      /* Failure: MiG does not claim the reply, so free
+	 this call's allocation; unmap buf if still mapped.  */
+      if (ouralloc)
+	munmap (*data, allocsize);
+      if (buf)
+	munmap ((caddr_t) buf, buflen);
+      return err;
+    }
+  return err;
+
+ fail_pre:
+  if (ouralloc)
+    munmap (*data, allocsize);
+  return err;
 }

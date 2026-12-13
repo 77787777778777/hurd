@@ -77,7 +77,9 @@ diskfs_S_dir_rmdir (struct protid *dircred,
   if (!S_ISDIR (np->dn_stat.st_mode))
     return done (ENOTDIR, np);
 
-  if (!diskfs_dirempty (np, dircred))
+  /* Catch dirempty faults and report an unknown directory
+     as non-empty rather than crash or remove it.  */
+  if (!diskfs_dirempty_catch (np, dircred))
     return done (ENOTEMPTY, np);
 
   /* Here we go!  */

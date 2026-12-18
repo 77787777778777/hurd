@@ -48,6 +48,13 @@
    faults need a worker to supply them, so a small pool
    self-exhausts.  Keep reserves circulating data_requests. */
 #define WORKER_COUNT 48
+/* The default 8 MiB HTL thread stacks reserve about 400 MiB of a task's
+   virtual address space for one pool (receiver plus 48 workers).  A
+   server such as ext2fs runs two pools alongside a 256 MiB disk cache,
+   which leaves no headroom below gnumach's default per-task VM limit
+   (the physical memory size) on a 1 GiB guest.  Pager request handlers
+   are shallow, so a 256 KiB stack keeps them well within the limit.  */
+#define WORKER_STACK_SIZE (256 * 1024)
 
 /* An request contains the message received from the port set.  */
 struct request
@@ -345,6 +352,7 @@ pager_start_workers (struct port_bucket *pager_bucket,
   size_t i;
   pthread_t service_paging_pthread;
   pthread_t worker_pthreads[WORKER_COUNT];
+  pthread_attr_t attr;
   struct pager_requests *requests;
   struct rlimit limits = { RLIM_INFINITY, RLIM_INFINITY };
 
@@ -378,8 +386,11 @@ pager_start_workers (struct port_bucket *pager_bucket,
   pthread_cond_init (&requests->inhibit_wakeup, NULL);
   pthread_mutex_init (&requests->lock, NULL);
 
+  pthread_attr_init (&attr);
+  pthread_attr_setstacksize (&attr, WORKER_STACK_SIZE);
+
   /* Make a thread to service paging requests.  */
-  err = pthread_create (&service_paging_pthread, NULL,
+  err = pthread_create (&service_paging_pthread, &attr,
 			service_paging_requests, requests);
   if (err)
     goto free_queue;
@@ -391,7 +402,7 @@ pager_start_workers (struct port_bucket *pager_bucket,
       requests->workers[i].tag = 0;
       queue_init (&requests->workers[i].queue);
 
-      err = pthread_create (&worker_pthreads[i], NULL, &worker_func,
+      err = pthread_create (&worker_pthreads[i], &attr, &worker_func,
 			    &requests->workers[i]);
       if (err)
 	goto pthreads_cancel;

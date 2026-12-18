@@ -190,6 +190,7 @@ main (int argc, char **argv)
   mach_port_t bootstrap;
   mach_port_t next_task;
   pthread_t t, mt;
+  pthread_attr_t attr;
   file_t underlying_node = MACH_PORT_NULL;
 
   /* Parse options */
@@ -213,7 +214,9 @@ main (int argc, char **argv)
         error (1, errno, "cannot lock all memory");
 
       machdev_device_init ();
-      err = pthread_create (&t, NULL, machdev_server, NULL);
+      pthread_attr_init (&attr);
+      pthread_attr_setstacksize (&attr, WIRED_THREAD_STACK_SIZE);
+      err = pthread_create (&t, &attr, machdev_server, NULL);
       if (err)
         error (1, err, "Creating machdev_server thread");
       pthread_detach (t);
@@ -268,7 +271,7 @@ main (int argc, char **argv)
 
   if (next_task != MACH_PORT_NULL)
     {
-      err = pthread_create(&mt, NULL, machdev_trivfs_server_loop, NULL);
+      err = pthread_create(&mt, &attr, machdev_trivfs_server_loop, NULL);
       if (err)
 	error(1, err, "Creating machdev_trivfs_server_loop thread");
       pthread_detach(mt);

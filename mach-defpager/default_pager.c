@@ -3033,6 +3033,7 @@ start_default_pager_thread(boolean_t internal)
 	default_pager_thread_t *ndpt;
 	kern_return_t kr;
 	error_t err;
+	pthread_attr_t attr;
 
 	ndpt = (default_pager_thread_t *) malloc(sizeof *ndpt);
 	if (ndpt == 0)
@@ -3045,7 +3046,9 @@ start_default_pager_thread(boolean_t internal)
 	if (kr != KERN_SUCCESS)
 		panic(my_name);
 
-	err = pthread_create(&ndpt->dpt_thread, NULL, default_pager_thread,
+	pthread_attr_init (&attr);
+	pthread_attr_setstacksize (&attr, WIRED_THREAD_STACK_SIZE);
+	err = pthread_create(&ndpt->dpt_thread, &attr, default_pager_thread,
 			     ndpt);
 	if (!err)
 		pthread_detach (ndpt->dpt_thread);

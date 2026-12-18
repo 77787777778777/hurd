@@ -24,3 +24,9 @@ error_t wire_task_self (void);
 
 /* Wire down all memory currently allocated at START for LEN bytes. */
 error_t wire_segment (vm_address_t start, vm_size_t len);
+
+/* Stack size for threads created by a task that wires itself.
+   wire_task_self wires future mappings too, so the default 8 MiB HTL
+   stack of each new thread would be faulted in and wired down in full.
+   The RPC and device server loops are shallow, so use a smaller stack. */
+#define WIRED_THREAD_STACK_SIZE (256 * 1024)

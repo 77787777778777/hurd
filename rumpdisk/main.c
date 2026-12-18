@@ -147,6 +147,7 @@ main (int argc, char **argv)
   mach_port_t bootstrap = MACH_PORT_NULL;
   int err;
   pthread_t t;
+  pthread_attr_t attr;
 
   setenv ("RUMP_NCPU", "1", 1);
   setenv ("RUMP_VERBOSE", "1", 1);
@@ -175,7 +176,9 @@ main (int argc, char **argv)
     pthread_once (&rump_hw_initialized, do_rump_hw_init);
 
   machdev_device_init ();
-  err = pthread_create (&t, NULL, rumpdisk_multithread_server, NULL);
+  pthread_attr_init (&attr);
+  pthread_attr_setstacksize (&attr, WIRED_THREAD_STACK_SIZE);
+  err = pthread_create (&t, &attr, rumpdisk_multithread_server, NULL);
   if (err)
     return err;
   pthread_detach (t);

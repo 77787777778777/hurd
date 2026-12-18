@@ -18,6 +18,7 @@
 
 #include <assert.h>
 #include <string.h>
+#include <pthread.h>
 #include <arpa/inet.h>
 #include <net/if_ether.h>
 #include <error.h>
@@ -41,6 +42,7 @@
 #include <rump/rump_syscalls.h>
 #include <rump/rumperrno2host.h>
 
+#include "libshouldbeinlibc/wire.h"
 #include "if_hdr.h"
 #include "ioccom-rump.h"
 
@@ -372,6 +374,7 @@ init_interface(struct net_data *nd)
   io_return_t err;
   struct bpf_program p;
   pthread_t rcv_thread;
+  pthread_attr_t attr;
   /* use minimal 1 microsecond timeout, (0 does not work) */
   struct rump_timeval timeout = { 0, 1 };
 
@@ -447,7 +450,9 @@ init_interface(struct net_data *nd)
       return errno;
     }
 
-  err = pthread_create(&rcv_thread, 0, rcv_process, nd);
+  pthread_attr_init (&attr);
+  pthread_attr_setstacksize (&attr, WIRED_THREAD_STACK_SIZE);
+  err = pthread_create(&rcv_thread, &attr, rcv_process, nd);
   if (err != 0)
     {
       mach_print("ERROR: pthread_create(rcv)\n");

@@ -564,6 +564,7 @@ check_elf_phdr (struct execdata *e, const ElfW(Phdr) *mapped_phdr)
      (XXX should be machine-dependent??)
   */
   e->info.elf.execstack = 1;
+  e->info.elf.stack_size = 0;
 
   for (phdr = e->info.elf.phdr;
        phdr < &e->info.elf.phdr[e->info.elf.phnum];
@@ -592,11 +593,37 @@ check_elf_phdr (struct execdata *e, const ElfW(Phdr) *mapped_phdr)
 	break;
       case PT_GNU_STACK:
 	e->info.elf.execstack = phdr->p_flags & PF_X;
+	/* GNU ld sets p_memsz from -z stack-size.  A zero value keeps
+	   mach_setup_thread's default initial stack size.  */
+	e->info.elf.stack_size = phdr->p_memsz;
 	break;
       }
 
   if (!seen_phdr)
     e->info.elf.phdr_addr = 0;
+}
+
+/* Return the initial stack size requested through PT_GNU_STACK p_memsz,
+   rounded up to a whole page.  The interpreter runs first on this same
+   stack, so it may increase the request but cannot shrink it.  Zero
+   means use the default size.  */
+static vm_size_t
+requested_stack_size (const struct execdata *e,
+		      const struct execdata *interp)
+{
+  vm_size_t size = e->info.elf.stack_size;
+
+  if (e->interp.section && interp->info.elf.stack_size > size)
+    size = interp->info.elf.stack_size;
+
+  if (size != 0)
+    {
+      if (size > ~(vm_size_t) 0 - (vm_page_size - 1))
+	return 0;
+      size = round_page (size);
+    }
+
+  return size;
 }
 
 
@@ -1338,8 +1365,11 @@ do_exec (file_t file,
   if (e.error)
     goto out;
 
-  /* Start up the initial thread at the entry point.  */
-  boot->stack_base = 0, boot->stack_size = 0; /* Don't care about values.  */
+  /* Start up the initial thread at the entry point.  A nonzero input
+     stack_size makes mach_setup_thread() use that size instead of its
+     default.  */
+  boot->stack_base = 0;
+  boot->stack_size = requested_stack_size (&e, &interp);
   e.error = mach_setup_thread (newtask, thread,
 			       (void *) (e.interp.section ? interp.entry :
 					 e.entry),

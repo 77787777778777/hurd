@@ -118,6 +118,7 @@ struct execdata
 	    int anywhere;	/* Nonzero if image can go anywhere.  */
 	    vm_address_t loadbase; /* Actual mapping location.  */
 	    int execstack;	/* Zero if stack can be nonexecutable.  */
+	    vm_size_t stack_size; /* Requested initial stack size, or zero.  */
 	  } elf;
       } info;
   };

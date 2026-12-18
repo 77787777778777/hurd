@@ -26,6 +26,12 @@ OBJS = $(SRCS:.c=.o) \
 target = startup
 HURDLIBS = shouldbeinlibc
 
+# startup calls wire_task_self(), which wires every page of the initial
+# stack that exec allocates.  GNU ld records -z stack-size in
+# PT_GNU_STACK p_memsz, which exec honors as the initial stack size.
+INITIAL_STACK_SIZE = 1048576
+startup-LDFLAGS = -Wl,-z,stack-size=$(INITIAL_STACK_SIZE)
+
 # startup does not use libports.  Disable the default payload to port
 # conversion.
 MIGSFLAGS="-DHURD_DEFAULT_PAYLOAD_TO_PORT=1"

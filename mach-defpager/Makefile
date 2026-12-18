@@ -32,6 +32,12 @@ OBJS 	:= $(SRCS:.c=.o) \
 HURDLIBS:= ihash shouldbeinlibc
 LDLIBS:= -lpthread
 
+# mach-defpager calls wire_task_self(), which wires every page of the
+# initial stack that exec allocates.  GNU ld records -z stack-size in
+# PT_GNU_STACK p_memsz, which exec honors as the initial stack size.
+INITIAL_STACK_SIZE = 1048576
+mach-defpager-LDFLAGS = -Wl,-z,stack-size=$(INITIAL_STACK_SIZE)
+
 include ../Makeconf
 
 MIGSFLAGS = -DSEQNOS -imacros $(srcdir)/mig-mutate.h -DHURD_DEFAULT_PAYLOAD_TO_PORT=1

@@ -1936,6 +1936,15 @@ S_fsys_get_options (mach_port_t control,
 }
 
 kern_return_t
+S_fsys_syncfs (mach_port_t control, int wait, int do_children)
+{
+  /* The startup translator has no backing store to flush.  Returning
+     success matches the other storage-less translators and keeps a
+     child sync request from failing the filesystem that hosts it.  */
+  return 0;
+}
+
+kern_return_t
 S_file_check_access (mach_port_t server,
                      int *allowed)
 {

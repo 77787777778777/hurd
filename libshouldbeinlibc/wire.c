@@ -26,6 +26,9 @@
 #include <elf.h>
 #include <mach/gnumach.h>
 #include <mach/vm_param.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include "wire.h"
 
 /* Wire down all memory currently allocated at START for LEN bytes;
    host_priv is the privileged host port. */
@@ -131,6 +134,25 @@ wire_task_self (void)
 {
   mach_port_t host, device;
   error_t err;
+  vm_size_t keep = WIRED_SIGNAL_STACK_SIZE;
+  const char *env = getenv ("HURD_WIRED_SIGNAL_STACK_SIZE");
+  if (env != NULL)
+    {
+      char *end = NULL;
+      unsigned long v = strtoul (env, &end, 0);
+      if (end != env && v > 0)
+        keep = (vm_size_t) v;
+    }
+
+  /* The Hurd signal thread is created with default pthread attributes,
+     so its stack size comes from RLIMIT_STACK.  Lower it for wired tasks
+     so the (auto-wired) signal thread pins only KEEP bytes instead of
+     the 8 MiB default.  Non-wired tasks are unaffected.  */
+  {
+    struct rlimit rl;
+    rl.rlim_cur = rl.rlim_max = keep;
+    (void) setrlimit (RLIMIT_STACK, &rl);
+  }
 
   err = get_privileged_ports (&host, &device);
   if (err)

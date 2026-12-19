@@ -30,3 +30,15 @@ error_t wire_segment (vm_address_t start, vm_size_t len);
    stack of each new thread would be faulted in and wired down in full.
    The RPC and device server loops are shallow, so use a smaller stack. */
 #define WIRED_THREAD_STACK_SIZE (256 * 1024)
+
+/* Target size for the glibc Hurd signal/message thread's stack in wired
+   tasks.  The signal thread is created with default pthread attributes,
+   so its stack size comes from RLIMIT_STACK; wire_task_self() lowers
+   RLIMIT_STACK to this value before the signal thread is created.
+   Default is 512 KiB (vs 8 MiB default).  Wired tasks only; non-wired
+   tasks keep 8 MiB.  Override at build time with
+   -DWIRED_SIGNAL_STACK_SIZE=<n> or at runtime with
+   HURD_WIRED_SIGNAL_STACK_SIZE=<n>. */
+#ifndef WIRED_SIGNAL_STACK_SIZE
+#define WIRED_SIGNAL_STACK_SIZE (512 * 1024)
+#endif

@@ -79,14 +79,14 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   ino_t id;
   enum lookup_type type;
 
-  if ((l_flags == REMOVE) || (l_flags == RENAME))
+  spec_dotdot = l_flags & SPEC_DOTDOT;
+  type = l_flags & ~SPEC_DOTDOT;
+
+  if ((type == REMOVE) || (type == RENAME))
     assert_backtrace (npp);
 
   if (npp)
     *npp = 0;
-
-  spec_dotdot = l_flags & SPEC_DOTDOT;
-  type = l_flags & ~SPEC_DOTDOT;
 
   namelen = strlen (name);
 

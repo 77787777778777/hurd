@@ -126,7 +126,8 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
   error_t err;
   struct node *cached;
 
-  if (l_flags == REMOVE || l_flags == RENAME)
+  if ((l_flags & ~SPEC_DOTDOT) == REMOVE
+      || (l_flags & ~SPEC_DOTDOT) == RENAME)
     assert_backtrace (np);
   /* SPEC_DOTDOT|LOOKUP consumes DP, so its result must be taken;
      with np == NULL the cache-hit branch below would release the
@@ -302,9 +303,9 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
       if (err && err != ENOENT)
 	return err;
 
-      if (l_flags == RENAME
-	  || (l_flags == CREATE && err == ENOENT)
-	  || (l_flags == REMOVE && err != ENOENT))
+      if ((l_flags & ~SPEC_DOTDOT) == RENAME
+	  || ((l_flags & ~SPEC_DOTDOT) == CREATE && err == ENOENT)
+	  || ((l_flags & ~SPEC_DOTDOT) == REMOVE && err != ENOENT))
 	{
 	  error_t err2;
 
@@ -318,10 +319,16 @@ diskfs_lookup (struct node *dp, char *name, lookup_flags_t l_flags,
 	    {
 	      if (np && !err)
 		{
-		  if (*np == dp)
-		    diskfs_nrele (*np);
-		  else
-		    diskfs_nput (*np);
+		  /* RENAME|SPEC_DOTDOT and REMOVE|SPEC_DOTDOT return a
+		     node already locked and referenced by the caller;
+		     only ordinary lookups own a reference here.  */
+		  if (!(l_flags & SPEC_DOTDOT))
+		    {
+		      if (*np == dp)
+			diskfs_nrele (*np);
+		      else
+			diskfs_nput (*np);
+		    }
 		  *np = 0;
 		}
 	      return err2;

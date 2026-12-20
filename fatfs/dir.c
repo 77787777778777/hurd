@@ -199,8 +199,12 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int spec_dotdot;
   struct node *np = 0;
   int retry_dotdot = 0;
+  /* A ".." lookup carries SPEC_DOTDOT alongside the lookup type.  Compare
+     the type alone so a read-only special lookup does not request a
+     writable pager that keeps the directory from becoming read-only.  */
   vm_prot_t prot =
-    (l_flags == LOOKUP) ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE);
+    (l_flags & ~SPEC_DOTDOT) == LOOKUP ? VM_PROT_READ
+                                       : (VM_PROT_READ | VM_PROT_WRITE);
   memory_object_t memobj;
   vm_address_t buf = 0;
   vm_size_t buflen = 0;
@@ -209,14 +213,14 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int looped;
   enum lookup_type type;
 
-  if ((l_flags == REMOVE) || (l_flags == RENAME))
+  spec_dotdot = l_flags & SPEC_DOTDOT;
+  type = l_flags & ~SPEC_DOTDOT;
+
+  if (type == REMOVE || type == RENAME)
     assert_backtrace (npp);
 
   if (npp)
     *npp = 0;
-
-  spec_dotdot = l_flags & SPEC_DOTDOT;
-  type = l_flags & ~SPEC_DOTDOT;
 
   namelen = strlen (name);
 

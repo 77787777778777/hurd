@@ -55,6 +55,11 @@ diskfs_create_node (struct node *dir,
 
   if (diskfs_check_readonly ())
     {
+      if (name)
+	/* The lookup for creation left a directory mapping in DS; without
+	   dropping it the mapping keeps the directory's pager alive as
+	   writable and later blocks remounting the filesystem read-only.  */
+	diskfs_drop_dirstat (dir, ds);
       *newnode = NULL;
       return EROFS;
     }

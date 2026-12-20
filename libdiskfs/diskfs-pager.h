@@ -43,7 +43,7 @@ extern struct pager_requests *diskfs_disk_pager_requests;
 
 struct disk_image_user
   {
-    jmp_buf env;
+    sigjmp_buf env;
     struct disk_image_user *next;
   };
 
@@ -52,12 +52,16 @@ struct disk_image_user
    `diskfs_end_catch_exception' (below), in which case
    diskfs_end_catch_exception should not be called and the access should be
    avoided.  */
+/* Like hurd_catch_signal, restore the signal mask when a disk-image
+   fault is caught: the signal handler runs with SIGBUS blocked, and a
+   plain setjmp/longjmp pair would leave it blocked for this thread,
+   making the next disk fault fatal.  */
 #define diskfs_catch_exception()					      \
 ({									      \
     struct disk_image_user *diu = alloca (sizeof *diu);			      \
     error_t err;							      \
     diu->next = diskfs_exception_diu;					      \
-    err = setjmp (diu->env);						      \
+    err = sigsetjmp (diu->env, 1);						      \
     if (err == 0)							      \
       diskfs_exception_diu = diu;					      \
     err;								      \

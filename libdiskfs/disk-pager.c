@@ -111,7 +111,7 @@ disk_image_offset (vm_address_t addr)
 static void
 fault_handler (int sig, long int sigcode, struct sigcontext *scp)
 {
-  jmp_buf *env;
+  sigjmp_buf *env;
   error_t err;
   vm_address_t offset;
 
@@ -152,6 +152,7 @@ fault_handler (int sig, long int sigcode, struct sigcontext *scp)
       err = EIO;
     }
 
-  /* Make `diskfault_catch' return the error code.  */
-  longjmp (*env, err);
+  /* Make `diskfs_catch_exception' return the error code, restoring
+     the signal mask saved by sigsetjmp.  */
+  siglongjmp (*env, err);
 }

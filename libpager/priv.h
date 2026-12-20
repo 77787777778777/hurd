@@ -142,6 +142,20 @@ extern int _pager_page_errors[];
 
 extern struct port_class *_pager_class;
 
+/* Why the most recent pager lookup returned NULL, tracked per thread
+   so a handler can tell a torn-down pager port from a bogus payload.
+   The queue records whether the request was received on a pager port;
+   the payload itself may already be freed when a worker resolves it.  */
+enum pager_lookup_failure
+{
+  PAGER_LOOKUP_OK,
+  PAGER_LOOKUP_TORN_DOWN,	/* pager port was torn down after enqueue */
+  PAGER_LOOKUP_INVALID,		/* payload did not name a pager port */
+};
+
+extern __thread enum pager_lookup_failure _pager_lookup_failure;
+extern __thread int _pager_request_from_pager_port;
+
 
 void _pager_block_termination (struct pager *);
 void _pager_allow_termination (struct pager *);

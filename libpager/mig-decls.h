@@ -29,13 +29,32 @@ typedef struct pager *pager_t;
 static inline struct pager * __attribute__ ((unused))
 begin_using_pager (mach_port_t port)
 {
-  return ports_lookup_port (0, port, _pager_class);
+  struct pager *p = ports_lookup_port (0, port, _pager_class);
+
+  if (p)
+    _pager_lookup_failure = PAGER_LOOKUP_OK;
+  else if (_pager_request_from_pager_port)
+    _pager_lookup_failure = PAGER_LOOKUP_TORN_DOWN;
+  else
+    _pager_lookup_failure = PAGER_LOOKUP_INVALID;
+  return p;
 }
 
 static inline struct pager * __attribute__ ((unused))
 begin_using_pager_payload (uintptr_t payload)
 {
-  return ports_lookup_payload (0, payload, _pager_class);
+  struct pager *p = ports_lookup_payload (0, payload, _pager_class);
+
+  /* The payload may point at freed memory by now; the demuxer checked
+     the originating port while libports still held a reference.  */
+  if (p)
+    _pager_lookup_failure = PAGER_LOOKUP_OK;
+  else if (_pager_request_from_pager_port)
+    _pager_lookup_failure = PAGER_LOOKUP_TORN_DOWN;
+  else
+    _pager_lookup_failure = PAGER_LOOKUP_INVALID;
+
+  return p;
 }
 
 static inline void __attribute__ ((unused))

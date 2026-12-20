@@ -384,11 +384,13 @@ main (int argc, char **argv)
       peercntlclass = 0;
       peercntl = 0;
 
-      /* We don't want to have a writable peropen on the underlying node
-	 when we'll never use it.  Ideally, we shouldn't open one until we
-	 do need it, in case it has an affect on the underlying node (like
-	 keeping DTR high and such).  */
-      openmode = O_RDWR;
+      /* With a separate HurdIO path, the underlying node is only used for
+	 metadata, so open its peropen without read or write flags.  A
+	 writable peropen here would make every open of this terminal hold a
+	 writable open on the host filesystem and prevent remounting it
+	 read-only.  Without the path, hurdio reads and writes the underlying
+	 node directly.  */
+      openmode = tty_arg ? 0 : O_RDWR;
       break;
 
     case T_PTYMASTER:

@@ -176,12 +176,14 @@ diskfs_lookup_hard (struct node *dp,
 {
   const size_t namelen = strlen (name);
   struct tmpfs_dirent *d, **prevp;
+  lookup_flags_t type = l_flags & ~SPEC_DOTDOT;
+  int spec_dotdot = l_flags & SPEC_DOTDOT;
 
-  if (l_flags == REMOVE || l_flags == RENAME)
+  if (type == REMOVE || type == RENAME)
     assert_backtrace (np);
 
   if (ds)
-    ds->dotdot = l_flags & SPEC_DOTDOT;
+    ds->dotdot = spec_dotdot;
 
   if (namelen == 1 && name[0] == '.')
     {
@@ -201,7 +203,7 @@ diskfs_lookup_hard (struct node *dp,
       if (dddn == 0)		/* root directory */
 	return EAGAIN;
 
-      if (l_flags == (REMOVE|SPEC_DOTDOT) || l_flags == (RENAME|SPEC_DOTDOT))
+      if (spec_dotdot && (type == REMOVE || type == RENAME))
         {
 	  *np = *dddn->hprevp;
 	  assert_backtrace (*np);
@@ -214,7 +216,7 @@ diskfs_lookup_hard (struct node *dp,
 	  pthread_mutex_unlock (&dp->lock);
           err = diskfs_cached_lookup ((ino_t) (intptr_t) dddn, np);
 
-	  if (l_flags == (LOOKUP|SPEC_DOTDOT))
+	  if (spec_dotdot && type == LOOKUP)
 	    diskfs_nrele (dp);
 	  else
 	    pthread_mutex_lock (&dp->lock);

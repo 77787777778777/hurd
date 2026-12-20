@@ -61,6 +61,7 @@ struct request
 {
   struct item item;
   mig_routine_t routine;
+  int pager_port;		/* received on a pager-class port */
 };
 
 /* A struct request object is immediately followed by the received
@@ -107,9 +108,27 @@ pager_demuxer (struct pager_requests *requests,
 {
   error_t err = MIG_NO_REPLY;
 
+  mig_routine_t pager_routine;
   mig_routine_t routine;
-  if (! ((routine = _pager_memory_object_server_routine (inp)) ||
-	 (routine = ports_notify_server_routine (inp))))
+  int pager_port = 0;
+
+  pager_routine = _pager_memory_object_server_routine (inp);
+  if (pager_routine)
+    {
+      /* libports holds a reference to the port while demuxing, so the
+	 payload names a live port_info here.  Remember whether it was
+	 a pager port: the worker's lookup runs later, after the port
+	 may be torn down and its payload freed.  */
+      if (MACH_MSGH_BITS_LOCAL (inp->msgh_bits)
+	  == MACH_MSG_TYPE_PROTECTED_PAYLOAD)
+	{
+	  struct port_info *pi =
+	    (struct port_info *) inp->msgh_protected_payload;
+	  pager_port = (pi && pi->class == _pager_class);
+	}
+      routine = pager_routine;
+    }
+  else if (! (routine = ports_notify_server_routine (inp)))
     return FALSE;
 
 #define MASK	(8u - 1u)
@@ -124,6 +143,7 @@ pager_demuxer (struct pager_requests *requests,
     }
 
   r->routine = routine;
+  r->pager_port = pager_port;
   memcpy (request_inp (r), inp, inp->msgh_size);
 
   pthread_mutex_lock (&requests->lock);
@@ -247,6 +267,7 @@ worker_func (void *arg)
       mig_reply_setup (request_inp (r), (mach_msg_header_t *) &reply_msg);
 
       /* Call the server routine.  */
+      _pager_request_from_pager_port = r->pager_port;
       (*r->routine) (request_inp (r), (mach_msg_header_t *) &reply_msg);
 
       /* What follows is basically the second part of

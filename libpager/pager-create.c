@@ -18,6 +18,9 @@
 #include "priv.h"
 
 struct port_class *_pager_class;
+__thread enum pager_lookup_failure _pager_lookup_failure
+  = PAGER_LOOKUP_INVALID;
+__thread int _pager_request_from_pager_port;
 
 static struct pager *
 _pager_create (size_t size,

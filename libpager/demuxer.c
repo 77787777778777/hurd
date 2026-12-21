@@ -18,6 +18,7 @@
 #include <assert-backtrace.h>
 #include <error.h>
 #include <mach/mig_errors.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -164,6 +165,177 @@ pager_demuxer (struct pager_requests *requests,
   return TRUE;
 }
 
+/* Destroy the port rights carried by a received request, leaving its
+   out-of-line memory to the handler that owns it.  The pager
+   data_return handler releases its OOL buffer page by page:
+   resupplied pages are transferred to the kernel with
+   memory_object_data_supply (whose Dealloc transfers the mapping),
+   and every other page, including early drops and omitted pages, is
+   munmapped.  A whole-range vm_deallocate here would double-free
+   those pages; after another request mapped new OOL data into the
+   freed address range it would also unmap that live buffer and make
+   its handler fault on an unmapped page.
+
+   Mach's mach_msg_destroy releases both port rights and every OOL
+   memory mapping, and neither Mach nor MIG provides a helper to
+   release only the port rights.  This manual descriptor walk therefore
+   mirrors glibc's mach_msg_destroy (including user-space descriptor
+   layout and port-right cases) but omits non-port OOL deallocation.
+
+   Port rights, including MOVE_RECEIVE payloads in terminate/copy,
+   still have to be released here because handlers treat message port
+   arguments as borrowed.  Out-of-line port arrays are copyout
+   allocations, not handler-owned data, so release their mapping after
+   destroying the rights.  The received msgh_local_port is the
+   destination port name and carries no right, so it is not destroyed
+   (matching mach_msg_destroy).  No other current pager request carries
+   non-port OOL memory; if one is added, its handler must release that
+   buffer on every success and error path.  */
+static void
+pager_destroy_port (mach_port_t port, mach_msg_type_name_t type)
+{
+  if (!MACH_PORT_VALID (port))
+    return;
+
+  /* This mirrors glibc's mach_msg_destroy_port.  The kernel normalizes
+     received port descriptors to MOVE_* during copyin (COPY_SEND and
+     MAKE_* become MOVE_SEND/MOVE_SEND_ONCE), so MAKE_* and the absent
+     COPY_SEND case only matter for parity with that cleanup helper.  */
+  switch (type)
+    {
+    case MACH_MSG_TYPE_MOVE_SEND:
+    case MACH_MSG_TYPE_MOVE_SEND_ONCE:
+      mach_port_deallocate (mach_task_self (), port);
+      break;
+    case MACH_MSG_TYPE_MOVE_RECEIVE:
+      mach_port_mod_refs (mach_task_self (), port,
+			  MACH_PORT_RIGHT_RECEIVE, -1);
+      break;
+    case MACH_MSG_TYPE_MAKE_SEND:
+      mach_port_insert_right (mach_task_self (), port, port,
+			      MACH_MSG_TYPE_MAKE_SEND);
+      mach_port_deallocate (mach_task_self (), port);
+      break;
+    case MACH_MSG_TYPE_MAKE_SEND_ONCE:
+      mach_port_extract_right (mach_task_self (), port,
+			       MACH_MSG_TYPE_MAKE_SEND_ONCE,
+			       &port, &type);
+      mach_port_deallocate (mach_task_self (), port);
+      break;
+    }
+}
+
+static void
+pager_destroy_request_ports (mach_msg_header_t *msg)
+{
+  mach_msg_bits_t mbits = msg->msgh_bits;
+  vm_offset_t saddr;
+  vm_offset_t eaddr;
+
+  pager_destroy_port (msg->msgh_remote_port, MACH_MSGH_BITS_REMOTE (mbits));
+
+  if (!(mbits & MACH_MSGH_BITS_COMPLEX)
+      || msg->msgh_size < sizeof *msg)
+    return;
+
+  saddr = (vm_offset_t) (msg + 1);
+  eaddr = (vm_offset_t) msg + msg->msgh_size;
+  if (eaddr < saddr)
+    return;
+
+  /* Unlike a MIG-generated server routine, this walker parses message
+     descriptors by hand, so check every step against msgh_size rather
+     than trusting a truncated or malformed body.  Layout and alignment
+     match glibc's mach_msg_destroy: received messages use user-space
+     alignment, which equals sizeof (vm_offset_t) on supported LP64
+     and ILP32 ABIs.  */
+  while (saddr < eaddr)
+    {
+      mach_msg_type_long_t *type;
+      mach_msg_type_name_t name;
+      mach_msg_type_size_t size;
+      mach_msg_type_number_t number;
+      boolean_t is_inline;
+      uint64_t length;
+      vm_offset_t addr;
+
+      if (eaddr - saddr < sizeof (mach_msg_type_t))
+	return;
+      type = (mach_msg_type_long_t *) saddr;
+      is_inline = type->msgtl_header.msgt_inline;
+      if (type->msgtl_header.msgt_longform)
+	{
+	  if (eaddr - saddr < sizeof (mach_msg_type_long_t))
+	    return;
+	  name = type->msgtl_name;
+	  size = type->msgtl_size;
+	  number = type->msgtl_number;
+	  saddr += sizeof (mach_msg_type_long_t);
+	}
+      else
+	{
+	  name = type->msgtl_header.msgt_name;
+	  size = type->msgtl_header.msgt_size;
+	  number = type->msgtl_header.msgt_number;
+	  saddr += sizeof (mach_msg_type_t);
+	}
+
+      /* Use 64-bit arithmetic here so a malformed descriptor on a
+	 32-bit machine cannot wrap the allocation calculation.  */
+      length = (((uint64_t) number * size) + 7) >> 3;
+      length = (length + sizeof (vm_offset_t) - 1)
+	& ~((uint64_t) sizeof (vm_offset_t) - 1);
+
+      if (is_inline)
+	{
+	  if (length > eaddr - saddr)
+	    return;
+	  addr = saddr;
+	}
+      else
+	{
+	  if (eaddr - saddr < sizeof (vm_offset_t))
+	    return;
+	  addr = * (vm_offset_t *) saddr;
+	}
+
+      if (MACH_MSG_TYPE_PORT_ANY (name))
+	{
+	  mach_msg_type_number_t i;
+
+	  if (is_inline)
+	    {
+	      mach_port_name_inlined_t *ports =
+		(mach_port_name_inlined_t *) addr;
+
+	      /* A port field's element count must fit in the inline
+		 payload before we index the port array.  */
+	      if ((uint64_t) number * sizeof *ports > length)
+		return;
+	      for (i = 0; i < number; i++)
+		pager_destroy_port (ports[i].name, name);
+	    }
+	  else
+	    {
+	      mach_port_t *ports = (mach_port_t *) addr;
+
+	      if ((uint64_t) number * sizeof *ports > length)
+		return;
+	      for (i = 0; i < number; i++)
+		pager_destroy_port (ports[i], name);
+	      /* munmap goes through vm_deallocate, which rounds to pages.  */
+	      if (addr != 0 && length != 0)
+		munmap ((void *) addr, (vm_size_t) length);
+	    }
+	}
+
+      if (is_inline)
+	saddr += (vm_offset_t) length;
+      else
+	saddr += sizeof (vm_offset_t);
+    }
+}
+
 /* XXX: The libc should provide this function.  */
 static void
 mig_reply_setup (
@@ -275,15 +447,14 @@ worker_func (void *arg)
       mig_reply_header_t *request = (mig_reply_header_t *) request_inp (r);
       mig_reply_header_t *reply = &reply_msg;
 
-      /* Destroy the request message unconditionally: handlers
-	 treat control/name as borrowed message copies and never
-	 deallocate them (the init handler takes counted refs for the
-	 stored pair, see object-init.c), so this destroy is their
-	 only release.  MOVE_RECEIVE payloads (terminate, copy) die
-	 here as intended.  Spare the reply port so the error reply
-	 below can still be sent.  */
+      /* Release the request's port rights.  Handlers treat
+	 control/name as borrowed message copies and own any OOL data
+	 pages themselves (see pager_destroy_request_ports), so this is
+	 the only release of MOVE_RECEIVE payloads (terminate, copy)
+	 and of the MAKE_SEND control/name copies.  Spare the reply port
+	 so the error reply below can still be sent.  */
       request->Head.msgh_remote_port = MACH_PORT_NULL;
-      mach_msg_destroy (&request->Head);
+      pager_destroy_request_ports (&request->Head);
 
       switch (reply->RetCode)
 	{

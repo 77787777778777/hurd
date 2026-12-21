@@ -74,17 +74,24 @@ dev_write (struct store *store, store_offset_t addr,
            size_t len, size_t *amount)
 {
   recnum_t recnum = addr;
-  error_t err;
-  int amount_r;
+  error_t raw;
+  int amount_r = 0;
 
   if (recnum != addr)
-    return EOVERFLOW;
+    {
+      *amount = 0;
+      return EOVERFLOW;
+    }
 
-  err = dev_error (device_write (store->port, 0, addr,
-					 (io_buf_ptr_t)buf, len,
-					 &amount_r));
-  *amount = amount_r;
-  return err;
+  raw = device_write (store->port, 0, addr, (io_buf_ptr_t)buf, len,
+		      &amount_r);
+  /* device_write returns before storing its output on send failure;
+     report no progress instead of stack garbage.  */
+  if (raw || amount_r < 0)
+    *amount = 0;
+  else
+    *amount = (size_t) amount_r > len ? len : (size_t) amount_r;
+  return dev_error (raw);
 }
 
 static error_t

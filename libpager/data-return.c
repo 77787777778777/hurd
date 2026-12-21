@@ -24,16 +24,32 @@
 /* Whether the write this thread is doing leaves the pages resident.  */
 static __thread int write_keeps_page;
 
+/* Release a received data buffer that this handler owns.  The demuxer
+   no longer destroys OOL memory because pages resupplied with
+   memory_object_data_supply are transferred individually, so callers
+   must use this only before any page of the buffer has been supplied
+   or individually munmapped.  OOL buffers are page mappings; round up
+   in case a descriptor's length is not page aligned.  */
+static void
+release_data_mapping (pointer_t data, vm_size_t length)
+{
+  if (data != 0 && length != 0)
+    {
+      vm_size_t rounded = (length + __vm_page_size - 1)
+	& ~(__vm_page_size - 1);
+      munmap ((void *) data, rounded);
+    }
+}
+
 int
 pager_write_keeps_page (void)
 {
   return write_keeps_page;
 }
 
-/* Worker function used by _pager_S_memory_object_data_return
-   and _pager_S_memory_object_data_initialize.  All args are
-   as for _pager_S_memory_object_data_return; the additional
-   INITIALIZING arg identifies which function is calling us. */
+/* Worker function used by _pager_S_memory_object_data_return.  Its
+   arguments match that handler; INITIALIZING is left from the
+   historical data_initialize path, which libpager no longer has.  */
 kern_return_t
 _pager_do_write_request (struct pager *p,
 			 mach_port_t control,
@@ -56,7 +72,10 @@ _pager_do_write_request (struct pager *p,
 
   if (!p
       || p->port.class != _pager_class)
-    return EOPNOTSUPP;
+    {
+      release_data_mapping (data, length);
+      return EOPNOTSUPP;
+    }
 
   /* Acquire the right to meddle with the pagemap */
   pthread_mutex_lock (&p->interlock);
@@ -69,16 +88,21 @@ _pager_do_write_request (struct pager *p,
      action is the same.  Only a bogus length/offset on the live
      object is worth reporting.  */
   if (p->pager_state != NORMAL || control != p->memobjcntl)
-    goto release_out;
+    {
+      release_data_mapping (data, length);
+      goto release_out;
+    }
   if (length % __vm_page_size)
     {
       printf ("incg data return: bad length size %lu\n",
 		(unsigned long)length);
+      release_data_mapping (data, length);
       goto release_out;
     }
   if (offset % __vm_page_size)
     {
       printf ("incg data return: misaligned request\n");
+      release_data_mapping (data, length);
       goto release_out;
     }
   npages = length / __vm_page_size;
@@ -225,6 +249,9 @@ _pager_do_write_request (struct pager *p,
     {
       if (omitdata & (1U << i))
 	{
+	  /* This page's data is discarded; its OOL mapping is still
+	     ours to release.  */
+	  munmap ((void *) (data + (vm_page_size * i)), vm_page_size);
 	  notified[i] = 0;
 	  continue;
 	}

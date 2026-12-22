@@ -339,14 +339,20 @@ struct pending_blocks
   int disk_cache;
 };
 
-/* Write the any pending blocks in PB.  */
+/* Write any pending blocks in PB.  If WROTE is non-NULL, store there
+   the number of bytes the store actually accepted, so a failed run
+   reports only its completed prefix.  */
 static error_t
-pending_blocks_write (struct pending_blocks *pb)
+pending_blocks_write (struct pending_blocks *pb, size_t *wrote)
 {
+  if (wrote)
+    *wrote = 0;
+
   if (pb->num > 0)
     {
       error_t err;
-      size_t length = pb->num << log2_block_size, amount;
+      size_t length = pb->num << log2_block_size;
+      size_t amount = 0;
 
       ext2_debug ("writing block %u[%ld]", pb->block, pb->num);
 
@@ -365,6 +371,10 @@ pending_blocks_write (struct pending_blocks *pb)
 	err = journal_store_write (pb->block, length, pb->buf, &amount,
 				   pb->disk_cache);
 
+      if (amount > length)
+	amount = length;
+      if (wrote)
+	*wrote = amount;
       if (err)
 	return err;
       else if (amount != length)
@@ -392,7 +402,7 @@ pending_blocks_init (struct pending_blocks *pb, void *buf, int disk_cache)
 static error_t
 pending_blocks_skip (struct pending_blocks *pb)
 {
-  error_t err = pending_blocks_write (pb);
+  error_t err = pending_blocks_write (pb, NULL);
   pb->offs += block_size;
   return err;
 }
@@ -404,7 +414,7 @@ pending_blocks_add (struct pending_blocks *pb, block_t block)
 {
   if (block != pb->block + pb->num)
     {
-      error_t err = pending_blocks_write (pb);
+      error_t err = pending_blocks_write (pb, NULL);
       if (err)
 	return err;
       pb->block = block;
@@ -461,6 +471,7 @@ file_pager_write_pages (struct node *node,
       vm_size_t blocks_built = 0;
       block_t prev = 0;
       block_t blk = 0;
+      int add_flushed = 0;
 
       pending_blocks_init (&pb, (void *) (buf + done), 0);
 
@@ -496,6 +507,7 @@ file_pager_write_pages (struct node *node,
 	  if (ferr)
 	    {
 	      err = ferr;
+	      add_flushed = 1;
 	      break;
 	    }
 
@@ -508,14 +520,24 @@ file_pager_write_pages (struct node *node,
 	}
 
       /* Flush exactly one coalesced run; even if the loop broke early,
-         we may have a valid prefix to push.  */
-      error_t werr = pending_blocks_write (&pb);
-      if (!err)
-	err = werr;
+         we may have a valid prefix to push.  If pending_blocks_add
+         already tried and failed to flush on a discontinuity, do not
+         retry the same blocks here.  */
+      vm_size_t run_written = 0;
+      if (!add_flushed)
+	{
+	  error_t werr = pending_blocks_write (&pb, &run_written);
+	  if (!err)
+	    err = werr;
+	}
 
       pthread_rwlock_unlock (lock);
-      /* Advance only by what we actually enumerated and flushed.  */
-      done += built;
+      /* Advance only by the bytes the store actually accepted.  A
+	 failed bulk write must not report its pages as written.  */
+      if (run_written > built)
+	run_written = built;
+      run_written -= run_written % vm_page_size;
+      done += run_written;
 
       /* Stop on error. */
       if (err)
@@ -590,13 +612,15 @@ file_pager_write_page (struct node *node, vm_offset_t offset, void *buf)
 	break;
       /* pager_unlock_page etc. have allocated it */
       assert_backtrace (block);
-      pending_blocks_add (&pb, block);
+      err = pending_blocks_add (&pb, block);
+      if (err)
+	break;
       offset += block_size;
       left -= block_size;
     }
 
   if (!err)
-    pending_blocks_write (&pb);
+    err = pending_blocks_write (&pb, NULL);
 
   pthread_rwlock_unlock (&diskfs_node_disknode (node)->alloc_lock);
 
@@ -736,7 +760,7 @@ disk_pager_write_page (vm_offset_t page, void *buf)
 	}
 
       if (!err)
-	err = pending_blocks_write (&pb);
+	err = pending_blocks_write (&pb, NULL);
     }
   else
     {

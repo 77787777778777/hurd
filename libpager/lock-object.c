@@ -136,7 +136,13 @@ _pager_lock_object (struct pager *p,
 	     && p->incarnation == my_generation
 	     && (lr->locks_pending > 0 || lr->pending_writes > 0))
 	pthread_cond_wait (&p->wakeup, &p->interlock);
-      if (kr || p->incarnation != my_generation)
+      if (lr->generation == my_generation && p->terminated == my_generation)
+	/* The kernel terminated the object before it answered us.  It
+	   holds no page of it any more and the pages it returned have
+	   been handled, so what is left to report is whether writing
+	   them failed.  */
+	err = lr->error;
+      else if (kr || p->incarnation != my_generation)
 	err = EIO;
       else
 	{

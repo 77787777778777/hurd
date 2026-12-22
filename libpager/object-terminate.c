@@ -53,6 +53,11 @@ _pager_S_memory_object_terminate (struct pager *p,
       pthread_cond_wait (&p->wakeup, &p->interlock);
     }
 
+  /* The kernel returns an object's dirty pages before it terminates it,
+     and a pager's requests are handled in order, so those writes are
+     done.  Lock requests still waiting on this incarnation need to know
+     that it ended this way.  */
+  p->terminated = p->incarnation;
   _pager_free_structure (p);
 
  out:

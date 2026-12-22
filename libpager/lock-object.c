@@ -37,6 +37,15 @@ _pager_lock_object (struct pager *p,
   kern_return_t kr;
 
   pthread_mutex_lock (&p->interlock);
+  if (p->pager_state == NOTINIT)
+    {
+      /* The kernel has no memory object for this pager: it has not sent
+	 memory_object_init yet, or it has terminated the object, after
+	 returning its dirty pages.  It holds no page of it, so there is
+	 nothing to write back or to flush.  */
+      pthread_mutex_unlock (&p->interlock);
+      return 0;
+    }
   if (p->pager_state != NORMAL)
     {
       pthread_mutex_unlock (&p->interlock);

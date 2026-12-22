@@ -24,6 +24,8 @@
 #include <error.h>
 #include <inttypes.h>
 #include <hurd/store.h>
+#include <mach.h>
+#include <mach/gnumach.h>
 #include "ext2fs.h"
 #include "journal.h"
 
@@ -714,10 +716,21 @@ disk_pager_write_page (vm_offset_t page, void *buf)
 
       if (live && live == (char *) disk_cache + (index << log2_block_size))
 	{
-	  size_t live_len = length < vm_page_size ? length : vm_page_size;
+	  vm_page_data_t live_copy;
 
-	  if (memcmp (buf, live, live_len) != 0)
-	    memcpy (buf, live, live_len);
+	  /* Read without faulting: this worker would have to service
+	     the data_request for its own evicted disk-cache page.  If
+	     the page is unavailable, the delivered snapshot is newer
+	     than any edit that could have faulted the page in.  */
+	  if (vm_page_read_if_present (mach_task_self (),
+				       (vm_address_t) live,
+				       live_copy) == KERN_SUCCESS)
+	    {
+	      size_t live_len = length < vm_page_size ? length : vm_page_size;
+
+	      if (memcmp (buf, live_copy, live_len) != 0)
+		memcpy (buf, live_copy, live_len);
+	    }
 	}
 
       if (live)
@@ -1315,6 +1328,9 @@ disk_cache_init (void)
   if (block_size != vm_page_size)
     ext2_panic ("Block size %u != vm_page_size %lu",
 		block_size, (unsigned long)vm_page_size);
+  if (sizeof (vm_page_data_t) != vm_page_size)
+    ext2_panic ("vm_page_data_t size %zu != vm_page_size %lu",
+		sizeof (vm_page_data_t), (unsigned long)vm_page_size);
 
   pthread_mutex_init (&disk_cache_lock, NULL);
   pthread_cond_init (&disk_cache_reassociation, NULL);

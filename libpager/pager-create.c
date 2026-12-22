@@ -48,6 +48,7 @@ _pager_create (size_t size,
   p->noterm = 0;
   p->termwaiting = 0;
   p->incarnation = 0;
+  p->terminated = ~0U;
   p->pagemap = 0;
   p->pagemapsize = 0;
 

@@ -71,6 +71,10 @@ struct pager
      free racing their wait wakes them promptly.  */
   unsigned incarnation;
 
+  /* The incarnation the kernel last ended with memory_object_terminate,
+     or ~0 if it has ended none.  */
+  unsigned terminated;
+
   short *pagemap;
   vm_size_t pagemapsize;	/* number of elements in PAGEMAP */
 };

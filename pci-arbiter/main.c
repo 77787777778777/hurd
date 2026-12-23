@@ -44,6 +44,7 @@
 #include "libshouldbeinlibc/wire.h"
 #include <pciaccess.h>
 #include <pthread.h>
+#include <sys/io.h>
 #include "pcifs.h"
 
 struct pcifs *fs;
@@ -138,6 +139,26 @@ netfs_demuxer (mach_msg_header_t * inp, mach_msg_header_t * outp)
     }
   else
     return FALSE;
+}
+
+/* Return nonzero if an arbiter already serves the "pci" device: the one
+   which booted the system.  */
+static int
+have_master_arbiter (void)
+{
+  mach_port_t dev_master, pci;
+  error_t err;
+
+  err = get_privileged_ports (NULL, &dev_master);
+  if (err || dev_master == MACH_PORT_NULL)
+    return 0;
+  err = device_open (dev_master, D_READ, "pci", &pci);
+  mach_port_deallocate (mach_task_self (), dev_master);
+  if (err || pci == MACH_PORT_NULL)
+    return 0;
+  device_close (pci);
+  mach_port_deallocate (mach_task_self (), pci);
+  return 1;
 }
 
 static void *
@@ -236,8 +257,20 @@ main (int argc, char **argv)
   if (err)
     error (1, err, "mapping time");
 
-  /* Start the PCI system: NB: pciaccess will choose x86 first and take lock */
+  /* Start the PCI system.  In a process named pci-arbiter, pciaccess drives
+     the hardware itself and probes every region by writing to it.  Devices
+     are in use when an arbiter is started as a translator, so it goes through
+     the one which booted the system, if there is one.  */
+  if (next_task == MACH_PORT_NULL && have_master_arbiter ())
+    {
+      netfs_server_name = "pci-arbiter-nested";
+      /* The I/O region files still need the ports, which pciaccess only
+         asks for when it drives the hardware.  */
+      if (ioperm (0, 0xffff, 1))
+        error (0, errno, "I/O ports");
+    }
   err = pci_system_init ();
+  netfs_server_name = "pci-arbiter";
   if (err)
     error (1, err, "Starting the PCI system");
 

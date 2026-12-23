@@ -470,7 +470,9 @@ main(int argc, char *argv[])
 	    error (8, errno, "waitpid on %d", child);
 
 	  err = fsys_goaway (active_control, goaway_flags);
-	  if (err && err != EBUSY)
+	  /* A translator which exits in its goaway routine never replies.  */
+	  if (err && err != EBUSY
+	      && err != MIG_SERVER_DIED && err != MACH_SEND_INVALID_DEST)
 	    error (9, err, "fsys_goaway");
 
 	  if (WIFSIGNALED (status))

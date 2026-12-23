@@ -206,10 +206,6 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int spec_dotdot;
   struct node *np = 0;
   ino_t retry_dotdot = 0;
-  /* One-shot guard: after one drop of DP->lock for the cached
-     lookup, accept a persistent entry instead of rescanning
-     forever under DP->lock. */
-  ino_t dance_inum = 0;
   /* A ".." lookup carries SPEC_DOTDOT alongside the lookup type.  Compare
      the type alone so a read-only special lookup does not request a
      writable pager that keeps the directory from becoming read-only.  */
@@ -328,49 +324,12 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	      np = dp;
 	      diskfs_nref (np);
 	    }
-	  else if (dance_inum && inum == dance_inum)
-	    {
-	      /* Accept the entry already danced for.  Do not take the
-		 target lock under DP->lock: an opposite dance holds the
-		 target while awaiting DP->lock (ABBA).  Drop DP first. */
-	      pthread_mutex_unlock (&dp->lock);
-	      err = diskfs_cached_lookup (inum, &np);
-	      if (err)
-		{
-		  pthread_mutex_lock (&dp->lock);
-		  goto out;
-		}
-	      pthread_mutex_lock (&dp->lock);
-	      /* The entry may have moved while DP was unlocked.
-		 Check the node against this scan's answer (inum);
-		 if moved, disarm the guard so the rescan dances
-		 for the new entry, put the target, and rescan. */
-	      if (np != dp && np->cache_id != inum)
-		{
-		  diskfs_nput (np);
-		  np = NULL;
-		  dance_inum = 0;
-		  goto try_again;
-		}
-	    }
 	  else
 	    {
-	      /* Do not hold DP->lock while the cached lookup locks
-		 the target: rename takes source then target, so that
-		 pair deadlocks.  Drop DP and rescan to revalidate. */
-	      pthread_mutex_unlock (&dp->lock);
+	      /* A child is locked while DP stays locked.  */
 	      err = diskfs_cached_lookup (inum, &np);
-	      /* Release the target before relocking DP: holding it
-		 across the wait deadlocks against an opposite lookup
-		 holding DP.  The rescan revalidates. */
-	      if (!err)
-		diskfs_nput (np);
-	      pthread_mutex_lock (&dp->lock);
-	      np = NULL;
 	      if (err)
 		goto out;
-	      dance_inum = inum;
-	      goto try_again;
 	    }
 	}
 

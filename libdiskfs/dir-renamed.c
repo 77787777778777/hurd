@@ -101,6 +101,24 @@ heal_dotdot (struct node *fnp, struct node *fdp, struct node *tdp,
     }
 }
 
+/* Lock the two different directories A and B.  Either may lie inside the
+   other, and others take a directory's lock before those of its entries,
+   so never wait for one of the two while holding the other.  */
+static void
+lock_directories (struct node *a, struct node *b)
+{
+  pthread_mutex_lock (&a->lock);
+  while (pthread_mutex_trylock (&b->lock))
+    {
+      struct node *busy = b;
+
+      pthread_mutex_unlock (&a->lock);
+      b = a;
+      a = busy;
+      pthread_mutex_lock (&a->lock);
+    }
+}
+
 /* Rename directory node FNP (whose parent is FDP, and which has name
    FROMNAME in that directory) to have name TONAME inside directory
    TDP.  None of these nodes are locked, and none should be locked
@@ -135,9 +153,10 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
   txn = diskfs_journal_start_transaction ();
   /* Now, lock the parent directories.  This is legal because tdp is not
      a child of fnp (guaranteed by checkpath above). */
-  pthread_mutex_lock (&fdp->lock);
   if (fdp != tdp)
-    pthread_mutex_lock (&tdp->lock);
+    lock_directories (fdp, tdp);
+  else
+    pthread_mutex_lock (&fdp->lock);
 
   /* 1: Lookup target; if it exists, make sure it's an empty directory. */
   ds = buf;

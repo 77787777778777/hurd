@@ -62,6 +62,10 @@ struct pager
   memory_object_control_t memobjcntl;
   memory_object_name_t memobjname;
 
+  /* The sequence number of the next message of the port to be queued, under
+     the request queue's lock (see demuxer.c).  */
+  mach_port_seqno_t next_seqno;
+
   int noterm;			/* number of threads blocking termination */
 
   int termwaiting:1;

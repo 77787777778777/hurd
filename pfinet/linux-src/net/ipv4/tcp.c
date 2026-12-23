@@ -1499,8 +1499,12 @@ static void tcp_close_pending (struct sock *sk)
 	while(req) {
 		struct open_request *iter;
 
-		if (req->sk)
+		if (req->sk) {
+			/* It was not accepted, zap it. */
+			tcp_set_state(req->sk, TCP_CLOSE);
+			tcp_send_active_reset(req->sk);
 			tcp_close(req->sk, 0);
+		}
 
 		iter = req;
 		req = req->dl_next;

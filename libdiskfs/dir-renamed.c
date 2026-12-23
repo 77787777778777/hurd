@@ -119,6 +119,38 @@ lock_directories (struct node *a, struct node *b)
     }
 }
 
+/* Fail if TONAME in TDP names FDP or a directory above it.  Such a
+   target cannot be empty, and diskfs_rename_dir, which locks its target
+   while it holds FDP, would lock FDP again or wait for a parent of it.
+   No nodes are locked on entry or return.  */
+static error_t
+check_target (struct node *fdp, struct node *tdp, const char *toname,
+	      struct protid *fromcred, struct protid *tocred, int excl)
+{
+  error_t err;
+  struct node *tnp;
+
+  pthread_mutex_lock (&tdp->lock);
+  err = diskfs_lookup (tdp, toname, LOOKUP, &tnp, 0, tocred);
+  pthread_mutex_unlock (&tdp->lock);
+  if (err)
+    return err == ENOENT ? 0 : err;
+  pthread_mutex_unlock (&tnp->lock);
+
+  if (S_ISDIR (tnp->dn_stat.st_mode))
+    {
+      /* checkpath consumes a reference and the lock of FDP.  */
+      pthread_mutex_lock (&fdp->lock);
+      diskfs_nref (fdp);
+      err = checkpath (tnp, fdp, fromcred);
+      if (err == EINVAL)
+	err = excl ? EEXIST : ENOTEMPTY;
+    }
+
+  diskfs_nrele (tnp);
+  return err;
+}
+
 /* Rename directory node FNP (whose parent is FDP, and which has name
    FROMNAME in that directory) to have name TONAME inside directory
    TDP.  None of these nodes are locked, and none should be locked
@@ -149,6 +181,14 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
 
   if (err)
     return err;
+
+  /* As in rename ("a/b/d", "a/b").  */
+  if (fdp != tdp)
+    {
+      err = check_target (fdp, tdp, toname, fromcred, tocred, excl);
+      if (err)
+	return err;
+    }
 
   txn = diskfs_journal_start_transaction ();
   /* Now, lock the parent directories.  This is legal because tdp is not

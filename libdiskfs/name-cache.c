@@ -260,51 +260,34 @@ diskfs_check_lookup_cache (struct node *dir, const char *name)
 	  struct node *np;
 	  error_t err;
 
-	  /* Do not hold DIR->lock while the cached lookup locks
-	     the target (rename takes source then target; that
-	     pair deadlocks).  Drop DIR around it and revalidate
-	     below; on a change, lose to a full scan. */
-	  pthread_mutex_unlock (&dir->lock);
-	  err = diskfs_cached_lookup (id, &np);
-	  /* Drop the target lock before relocking DIR (ABBA
-	     against an opposite lookup holding DIR). */
-	  if (!err)
+	  /* Node locks are taken parent before child, so a child is locked
+	     while DIR stays locked.  Its parent, named by "..", comes before
+	     DIR in that order: DIR has to be dropped around it.  */
+	  if (lookup_parent)
 	    {
-	      diskfs_nref (np);
-	      diskfs_nput (np);
-	    }
-	  pthread_mutex_lock (&dir->lock);
-	  if (err)
-	    return 0;
+	      pthread_mutex_unlock (&dir->lock);
+	      err = diskfs_cached_lookup (id, &np);
+	      pthread_mutex_lock (&dir->lock);
+	      if (err)
+		return 0;
 
-	  pthread_mutex_lock (&cache_lock);
-	  found = lookup (dir->cache_id, name, key, &bucket, &i);
-	  if (! found
-	      || bucket->node_cache_id[i] != id)
-	    {
-	      pthread_mutex_unlock (&cache_lock);
+	      /* DIR was unlocked: check that the cache still says the same. */
+	      pthread_mutex_lock (&cache_lock);
+	      found = lookup (dir->cache_id, name, key, &bucket, &i);
+	      if (! found
+		  || bucket->node_cache_id[i] != id)
+		{
+		  pthread_mutex_unlock (&cache_lock);
 
-	      /* Lose.  NP is unlocked, so nrele, not nput. */
-	      diskfs_nrele (np);
-	      return 0;
-	    }
-	  pthread_mutex_unlock (&cache_lock);
-	  /* Retake the target lock without holding DIR across
-	     the wait, revalidate under both, else put and lose. */
-	  pthread_mutex_unlock (&dir->lock);
-	  pthread_mutex_lock (&np->lock);
-	  pthread_mutex_lock (&dir->lock);
-	  pthread_mutex_lock (&cache_lock);
-	  found = lookup (dir->cache_id, name, key, &bucket, &i);
-	  if (! found
-	      || bucket->node_cache_id[i] != id)
-	    {
+		  /* Lose */
+		  diskfs_nput (np);
+		  return 0;
+		}
 	      pthread_mutex_unlock (&cache_lock);
-	      diskfs_nput (np);
-	      return 0;
 	    }
-	  pthread_mutex_unlock (&cache_lock);
-	  return np;
+	  else
+	    err = diskfs_cached_lookup (id, &np);
+	  return err ? 0 : np;
 	}
     }
 

@@ -161,6 +161,24 @@ have_master_arbiter (void)
   return 1;
 }
 
+/* What a client was sizing goes with its open.  */
+static void
+forget_peropen (struct peropen *po)
+{
+  struct pcifs_dirent *e;
+  size_t i;
+
+  pthread_mutex_lock (&fs->pci_conf_lock);
+  for (i = 0, e = fs->entries; i < fs->num_entries; i++, e++)
+    pci_bars_forget (e, po);
+  /* Users of a config file share one state, so it goes with any open of the
+     file: the one which is closing may be the one which wrote all ones.  If
+     it stayed, the next to size the register would take the size mask for
+     its address and write that back.  */
+  pci_bars_forget (po->np->nn->ln, PCI_BARS_FILE_CLIENT);
+  pthread_mutex_unlock (&fs->pci_conf_lock);
+}
+
 static void *
 netfs_server_func (void *arg)
 {
@@ -301,6 +319,8 @@ main (int argc, char **argv)
   err = fs_set_permissions (fs);
   if (err)
     error (1, err, "Setting permissions");
+
+  netfs_peropen_destroy_hook = forget_peropen;
 
   if (next_task != MACH_PORT_NULL)
     {

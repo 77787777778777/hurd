@@ -24,6 +24,7 @@
 #include <sys/resource.h>
 #include <errno.h>
 #include <stdio.h>
+#include <time.h>
 
 #include "priv.h"
 #include "memory_object_S.h"
@@ -37,8 +38,10 @@
   puts them into a queue.  A fixed number of consumers actually
   execute the server functions and send the reply.
 
-  The requests to an object O have to be processed in the order they
-  were received.  To this end, each worker has a local queue and a
+  The requests to an object O have to be processed in the order in which
+  the kernel sent them.  As several threads receive, each waits with its
+  message until those before it on the same port are queued: see
+  pager_wait_turn.  To keep that order, each worker has a local queue and a
   tag.  If a thread processes a request to O, it sets its tag to a
   unique identifier representing O.  If another thread now dequeues a
   second request to O, it enqueues it to the first workers queue.
@@ -96,9 +99,56 @@ struct pager_requests
   int asleep;
   pthread_cond_t wakeup;
   pthread_cond_t inhibit_wakeup;
+  pthread_cond_t turn;		/* a pager's next message has been queued */
   pthread_mutex_t lock;
   struct worker workers[WORKER_COUNT];
 };
+
+/* How long a message waits for the ones sent before it.  Going on without
+   them puts them out of order, so this is long: it is there for a receiver
+   which never comes back (the reason why there are several) and for a
+   message which never gets to the demultiplexer.  */
+#define TURN_WAIT_SEC 120
+
+/* Wait until the messages before SEQNO on P's port are queued.  The kernel
+   numbers a port's messages in the order in which it gives them out.
+   REQUESTS->lock is held.  */
+static void
+pager_wait_turn (struct pager_requests *requests, struct pager *p,
+		 mach_port_seqno_t seqno)
+{
+  struct timespec deadline;
+
+  if ((int) (seqno - p->next_seqno) <= 0)
+    return;
+
+  /* The monotonic clock, so that setting the time cannot end the wait.  */
+  clock_gettime (CLOCK_MONOTONIC, &deadline);
+  deadline.tv_sec += TURN_WAIT_SEC;
+  do
+    if (pthread_cond_clockwait (&requests->turn, &requests->lock,
+				CLOCK_MONOTONIC, &deadline) == ETIMEDOUT)
+      {
+	/* The turn may have come while the lock was being taken back.  */
+	if ((int) (seqno - p->next_seqno) > 0)
+	  fprintf (stderr, "libpager: message %u of a pager has not come, "
+		   "going on with %u\n", (unsigned) p->next_seqno,
+		   (unsigned) seqno);
+	break;
+      }
+  while ((int) (seqno - p->next_seqno) > 0);
+}
+
+/* The message SEQNO of P's port is queued, or never will be.
+   REQUESTS->lock is held.  */
+static void
+pager_pass_turn (struct pager_requests *requests, struct pager *p,
+		 mach_port_seqno_t seqno)
+{
+  if ((int) (seqno + 1 - p->next_seqno) > 0)
+    p->next_seqno = seqno + 1;
+  pthread_cond_broadcast (&requests->turn);
+}
 
 /* Demultiplex a single message directed at a pager port; INP is the
    message received; fill OUTP with the reply.  */
@@ -112,25 +162,39 @@ pager_demuxer (struct pager_requests *requests,
   mig_routine_t pager_routine;
   mig_routine_t routine;
   int pager_port = 0;
+  struct pager *p = NULL;
+
+  /* libports holds a reference to the port while demuxing, so the
+     payload names a live port_info here.  Every message of a pager's port
+     takes a turn, also one which is not queued.  */
+  if (MACH_MSGH_BITS_LOCAL (inp->msgh_bits)
+      == MACH_MSG_TYPE_PROTECTED_PAYLOAD)
+    {
+      struct port_info *pi =
+	(struct port_info *) inp->msgh_protected_payload;
+      if (pi && pi->class == _pager_class)
+	p = (struct pager *) pi;
+    }
 
   pager_routine = _pager_memory_object_server_routine (inp);
   if (pager_routine)
     {
-      /* libports holds a reference to the port while demuxing, so the
-	 payload names a live port_info here.  Remember whether it was
-	 a pager port: the worker's lookup runs later, after the port
-	 may be torn down and its payload freed.  */
-      if (MACH_MSGH_BITS_LOCAL (inp->msgh_bits)
-	  == MACH_MSG_TYPE_PROTECTED_PAYLOAD)
-	{
-	  struct port_info *pi =
-	    (struct port_info *) inp->msgh_protected_payload;
-	  pager_port = (pi && pi->class == _pager_class);
-	}
+      /* Remember whether it was a pager port: the worker's lookup runs
+	 later, after the port may be torn down and its payload freed.  */
+      pager_port = p != NULL;
       routine = pager_routine;
     }
   else if (! (routine = ports_notify_server_routine (inp)))
-    return FALSE;
+    {
+      if (p)
+	{
+	  pthread_mutex_lock (&requests->lock);
+	  pager_wait_turn (requests, p, inp->msgh_seqno);
+	  pager_pass_turn (requests, p, inp->msgh_seqno);
+	  pthread_mutex_unlock (&requests->lock);
+	}
+      return FALSE;
+    }
 
 #define MASK	(8u - 1u)
   mach_msg_size_t padded_size = (inp->msgh_size + MASK) & ~MASK;
@@ -139,6 +203,13 @@ pager_demuxer (struct pager_requests *requests,
   struct request *r = malloc (sizeof *r + padded_size);
   if (r == NULL)
     {
+      if (p)
+	{
+	  pthread_mutex_lock (&requests->lock);
+	  pager_wait_turn (requests, p, inp->msgh_seqno);
+	  pager_pass_turn (requests, p, inp->msgh_seqno);
+	  pthread_mutex_unlock (&requests->lock);
+	}
       err = ENOMEM;
       goto out;
     }
@@ -149,7 +220,13 @@ pager_demuxer (struct pager_requests *requests,
 
   pthread_mutex_lock (&requests->lock);
 
+  if (p)
+    pager_wait_turn (requests, p, inp->msgh_seqno);
+
   queue_enqueue (requests->queue_in, &r->item);
+
+  if (p)
+    pager_pass_turn (requests, p, inp->msgh_seqno);
 
   /* Awake worker, but only if not inhibited.  */
   if (requests->asleep > 0 && requests->queue_in == requests->queue_out)
@@ -575,6 +652,7 @@ pager_start_workers (struct port_bucket *pager_bucket,
 
   pthread_cond_init (&requests->wakeup, NULL);
   pthread_cond_init (&requests->inhibit_wakeup, NULL);
+  pthread_cond_init (&requests->turn, NULL);
   pthread_mutex_init (&requests->lock, NULL);
 
   pthread_attr_init (&attr);

@@ -192,14 +192,13 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
 
   pthread_mutex_lock (&cq->lock);
 
-  if (tsp && tsp->tv_sec == 0 && tsp->tv_nsec == 0 && cq->count == 0
-      && cq->num_connectors == 0)
+  if (tsp && tsp->tv_sec == 0 && tsp->tv_nsec == 0 && cq->count == 0)
     {
       pthread_mutex_unlock (&cq->lock);
       return EWOULDBLOCK;
     }
 
-  if (! sock && (cq->count > 0 || cq->num_connectors > 0))
+  if (! sock && cq->count > 0)
     /* The caller just wants to know if a connection ready.  */
     {
       pthread_mutex_unlock (&cq->lock);

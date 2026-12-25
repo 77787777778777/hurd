@@ -739,7 +739,7 @@ verify_nonexistent (struct iouser *cred, struct node *dir,
   assert_backtrace (protocol_version == 2);
 
   p = nfs_initialize_rpc (NFSPROC_LOOKUP (protocol_version),
-			  cred, 0, &rpcbuf, dir, -1);
+			  cred, strlen (name), &rpcbuf, dir, -1);
   if (! p)
     return errno;
 
@@ -798,7 +798,7 @@ nfs_lookup_rpc (struct iouser *cred, struct node *np,
   size_t dirlen;
 
   p = nfs_initialize_rpc (NFSPROC_LOOKUP (protocol_version),
-			  cred, 0, &rpcbuf, np, -1);
+			  cred, strlen (name), &rpcbuf, np, -1);
   if (! p)
     {
       pthread_mutex_unlock (&np->lock);
@@ -883,7 +883,7 @@ netfs_attempt_mkdir (struct iouser *cred, struct node *np,
   purge_lookup_cache (np, name, strlen (name));
 
   p = nfs_initialize_rpc (NFSPROC_MKDIR (protocol_version),
-			  cred, 0, &rpcbuf, np, -1);
+			  cred, strlen (name), &rpcbuf, np, -1);
   if (! p)
     return errno;
 
@@ -947,7 +947,7 @@ netfs_attempt_rmdir (struct iouser *cred, struct node *np,
   purge_lookup_cache (np, name, strlen (name));
 
   p = nfs_initialize_rpc (NFSPROC_RMDIR (protocol_version),
-			  cred, 0, &rpcbuf, np, -1);
+			  cred, strlen (name), &rpcbuf, np, -1);
   if (! p)
     return errno;
 
@@ -997,7 +997,7 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
     case NOT_POSSIBLE:
       pthread_mutex_lock (&dir->lock);
       p = nfs_initialize_rpc (NFSPROC_LINK (protocol_version),
-			      cred, 0, &rpcbuf, dir, -1);
+			      cred, strlen (name), &rpcbuf, dir, -1);
       if (! p)
 	{
           pthread_mutex_unlock (&dir->lock);
@@ -1030,10 +1030,13 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
 
     case SYMLINK:
       pthread_mutex_lock (&dir->lock);
-      p = nfs_initialize_rpc (NFSPROC_SYMLINK (protocol_version),
-			      cred, 0, &rpcbuf, dir, -1);
+      pthread_mutex_lock (&np->lock);
+      p = nfs_initialize_rpc (NFSPROC_SYMLINK (protocol_version), cred,
+			      strlen (name) + strlen (np->nn->transarg.name),
+			      &rpcbuf, dir, -1);
       if (! p)
 	{
+          pthread_mutex_unlock (&np->lock);
           pthread_mutex_unlock (&dir->lock);
           return errno;
 	}
@@ -1043,7 +1046,6 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
 
       p = xdr_encode_string (p, name);
 
-      pthread_mutex_lock (&np->lock);
       err = netfs_validate_stat (np, cred);
       if (err)
 	{
@@ -1079,7 +1081,7 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
 	      /* NFSPROC_SYMLINK stupidly does not pass back an
 		 fhandle, so we have to fetch one now. */
 	      p = nfs_initialize_rpc (NFSPROC_LOOKUP (protocol_version),
-				      cred, 0, &rpcbuf, dir, -1);
+				      cred, strlen (name), &rpcbuf, dir, -1);
 	      if (! p)
 		{
 		  pthread_mutex_unlock (&dir->lock);
@@ -1133,7 +1135,7 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
 	    return err;
 
 	  p = nfs_initialize_rpc (NFSPROC_CREATE (protocol_version),
-				  cred, 0, &rpcbuf, dir, -1);
+				  cred, strlen (name), &rpcbuf, dir, -1);
           if (! p)
 	    {
 	      pthread_mutex_unlock (&dir->lock);
@@ -1180,7 +1182,8 @@ netfs_attempt_link (struct iouser *cred, struct node *dir,
       else /* protocol_version != 2 */
 	{
 	  pthread_mutex_lock (&dir->lock);
-	  p = nfs_initialize_rpc (NFS3PROC_MKNOD, cred, 0, &rpcbuf, dir, -1);
+	  p = nfs_initialize_rpc (NFS3PROC_MKNOD, cred, strlen (name),
+				  &rpcbuf, dir, -1);
 	  if (! p)
 	    {
 	      pthread_mutex_unlock (&dir->lock);
@@ -1331,7 +1334,7 @@ netfs_attempt_create_file (struct iouser *cred, struct node *np,
   purge_lookup_cache (np, name, strlen (name));
 
   p = nfs_initialize_rpc (NFSPROC_CREATE (protocol_version),
-			  cred, 0, &rpcbuf, np, -1);
+			  cred, strlen (name), &rpcbuf, np, -1);
   if (! p) {
     pthread_mutex_unlock (&np->lock);
     return errno;
@@ -1472,7 +1475,7 @@ netfs_attempt_unlink (struct iouser *cred, struct node *dir,
     netfs_nrele (np);
 
   p = nfs_initialize_rpc (NFSPROC_REMOVE (protocol_version),
-			  cred, 0, &rpcbuf, dir, -1);
+			  cred, strlen (name), &rpcbuf, dir, -1);
   if (! p)
     return errno;
 
@@ -1540,7 +1543,8 @@ netfs_attempt_rename (struct iouser *cred, struct node *fromdir,
   pthread_mutex_lock (&fromdir->lock);
   purge_lookup_cache (fromdir, fromname, strlen (fromname));
   p = nfs_initialize_rpc (NFSPROC_RENAME (protocol_version),
-			  cred, 0, &rpcbuf, fromdir, -1);
+			  cred, strlen (fromname) + strlen (toname), &rpcbuf,
+			  fromdir, -1);
   if (! p)
     {
       pthread_mutex_unlock (&fromdir->lock);

@@ -372,13 +372,15 @@ connq_connect_cancel (struct connq *cq)
 error_t
 connq_set_length (struct connq *cq, int max)
 {
-  int omax;
+  unsigned omax;
 
   pthread_mutex_lock (&cq->lock);
   omax = cq->max;
-  cq->max = max;
+  /* The queue holds one connection more than the backlog, as on Linux: a
+     connect to an idle socket needs no listener to get in.  */
+  cq->max = (unsigned) max + 1;
 
-  if (max > omax && cq->count >= omax && cq->count < max
+  if (cq->max > omax && cq->count >= omax && cq->count < cq->max
       && cq->num_connectors >= cq->num_listeners)
     /* This is an increase in the number of connection slots which has
        made some slots available and there are waiting threads.  Wake

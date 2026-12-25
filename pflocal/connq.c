@@ -39,6 +39,8 @@ struct connq
 
   /* Threads that have done a connect on this queue wait on this condition.  */
   pthread_cond_t connectors;
+  /* Connects which have a place in the queue and have not put their
+     request into it yet.  Those which wait for a place are not counted.  */
   unsigned num_connectors;
 
   /* Recycled connq_request nodes (see CONNQ_REQUEST_FREE_MAX).  Guarded by
@@ -224,10 +226,8 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
     {
       assert_backtrace (! cq->head);
 
-      if (cq->num_connectors > 0)
-	/* Someone is waiting for an acceptor.  Signal that we can
-	   service their request.  */
-	pthread_cond_signal (&cq->connectors);
+      /* A connect may be waiting for the place which a listener gives.  */
+      pthread_cond_signal (&cq->connectors);
 
       do
 	{
@@ -246,6 +246,8 @@ connq_listen (struct connq *cq, struct timespec *tsp, struct sock **sock)
       struct connq_request *req = connq_request_dequeue (cq);
       *sock = req->sock;
       connq_request_free (cq, req);
+      /* Its place is free.  */
+      pthread_cond_signal (&cq->connectors);
     }
   else if (cq->num_listeners > 1)
     /* The caller will not actually process this request but someone
@@ -288,17 +290,19 @@ connq_connect (struct connq *cq, int noblock)
       return EWOULDBLOCK;
     }
 
-  cq->num_connectors ++;
-
-  while (cq->count + cq->num_connectors > cq->max + cq->num_listeners)
+  while (cq->count + cq->num_connectors >= cq->max + cq->num_listeners)
     /* The queue is full and there is no immediate listener to service
        us.  Block until we can get a slot.  */
     if (pthread_hurd_cond_wait_np (&cq->connectors, &cq->lock))
       {
-	cq->num_connectors --;
+	/* A wake-up which was meant for us goes to another.  */
+	pthread_cond_signal (&cq->connectors);
 	pthread_mutex_unlock (&cq->lock);
 	return EINTR;
       }
+
+  /* The place is ours.  */
+  cq->num_connectors ++;
 
   pthread_mutex_unlock (&cq->lock);
 
@@ -361,9 +365,8 @@ connq_connect_cancel (struct connq *cq)
   assert_backtrace (cq->num_connectors > 0);
   cq->num_connectors --;
 
-  if (cq->count + cq->num_connectors >= cq->max + cq->num_listeners)
-    /* A connector is blocked and could use the spot we reserved.  */
-    pthread_cond_signal (&cq->connectors);
+  /* A blocked connector could use the spot we reserved.  */
+  pthread_cond_signal (&cq->connectors);
 
   pthread_mutex_unlock (&cq->lock);
 }
@@ -380,12 +383,9 @@ connq_set_length (struct connq *cq, int max)
      connect to an idle socket needs no listener to get in.  */
   cq->max = (unsigned) max + 1;
 
-  if (cq->max > omax && cq->count >= omax && cq->count < cq->max
-      && cq->num_connectors >= cq->num_listeners)
-    /* This is an increase in the number of connection slots which has
-       made some slots available and there are waiting threads.  Wake
-       them up.  */
-    pthread_cond_broadcast (&cq->listeners);
+  if (cq->max > omax)
+    /* There are new places for connects which are waiting.  */
+    pthread_cond_broadcast (&cq->connectors);
 
   pthread_mutex_unlock (&cq->lock);
 

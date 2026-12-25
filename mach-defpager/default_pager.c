@@ -3697,14 +3697,21 @@ S_default_pager_object_set_size (default_pager_t ds,
 
   if (ds->dpager.limit < rounded_limit)
     {
+      /* The first page which could not be reached until now.  */
+      vm_offset_t old_end = trunc_page (ds->dpager.limit);
+
       /* The limit has not been exceeded heretofore.  Just change it.  */
       ds->dpager.limit = rounded_limit;
 
       /* Byte limit is used for truncation of file, which aren't rounded to
 	 page boundary.  But by enlarging of file we are free to increase this value*/
       ds->dpager.byte_limit = rounded_limit;
-      kr = memory_object_lock_request(ds->pager_request, 0,
-                                      rounded_limit,
+      /* The kernel looks at every page of the range, so only the new ones
+         are named: over the whole object, writing a file a page at a time
+         cost the square of its size.  No page below the old limit is
+         locked, the one lock set here goes with a flush.  */
+      kr = memory_object_lock_request(ds->pager_request, old_end,
+                                      rounded_limit - old_end,
                                       MEMORY_OBJECT_RETURN_NONE, FALSE,
                                       VM_PROT_NONE, MACH_PORT_NULL);
       if (kr != KERN_SUCCESS)

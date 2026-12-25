@@ -51,7 +51,6 @@ try_lookup (struct protid *dircred,
   int newnode = 0;
   struct dirstat *ds = 0;
   int mustbedir = 0;
-  mach_msg_type_name_t amt;
   int type;
   struct protid *newpi = 0;
   struct peropen *newpo = 0;
@@ -367,16 +366,7 @@ try_lookup (struct protid *dircred,
 	  newnamelen = nextnamelen + linklen + 1 + 1;
 	  linkbuf = alloca (newnamelen);
 
-	  if (diskfs_read_symlink_hook)
-	    err = (*diskfs_read_symlink_hook)(np, linkbuf);
-	  if (!diskfs_read_symlink_hook || err == EINVAL)
-	    {
-	      err = diskfs_node_rdwr (np, linkbuf,
-					0, np->dn_stat.st_size, 0,
-					dircred, &amt);
-	      if (!err)
-		assert_backtrace (amt == np->dn_stat.st_size);
-	    }
+	  err = _diskfs_read_symlink (np, linkbuf, dircred);
 	  if (err)
 	    goto out;
 
@@ -418,7 +408,8 @@ try_lookup (struct protid *dircred,
 	  np = 0;
 	  pthread_mutex_lock (&dnp->lock);
 
-	  if (filename == 0)	/* symlink to "" was the last component */
+	  /* A symlink to "" was the last component.  */
+	  if (!filename || !*filename)
 	    {
 	      np = dnp;
 	      dnp = 0;

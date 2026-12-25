@@ -369,12 +369,18 @@ netfs_S_dir_lookup (struct protid *dircred,
 	  linklen = np->nn_stat.st_size;
 
 	  nextnamelen = nextname ? strlen (nextname) + 1 : 0;
-	  newnamelen = nextnamelen + linklen + 1 + 1;
+	  newnamelen = nextnamelen + linklen + 1 + 1 + 1;
 	  linkbuf = alloca (newnamelen);
 
 	  err = netfs_attempt_readlink (dircred->user, np, linkbuf);
 	  if (err)
 	    goto out;
+
+	  /* The size of a link need not be the length of its target; some
+	     servers count the null as well.  */
+	  linklen = strnlen (linkbuf, linklen);
+	  if (linklen == 0)	/* symlink to "" */
+	    linkbuf[linklen++] = '.';
 
 	  if (nextname)
 	    {

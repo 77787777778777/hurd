@@ -43,6 +43,9 @@ struct connq
      request into it yet.  Those which wait for a place are not counted.  */
   unsigned num_connectors;
 
+  /* No listener will come any more.  */
+  int closed;
+
   /* Recycled connq_request nodes (see CONNQ_REQUEST_FREE_MAX).  Guarded by
      lock like the rest of the queue state. */
   struct connq_request *free_requests;
@@ -146,6 +149,7 @@ connq_create (struct connq **cq)
 
   new->num_listeners = 0;
   new->num_connectors = 0;
+  new->closed = 0;
   new->free_requests = NULL;
   new->num_free_requests = 0;
 
@@ -280,7 +284,7 @@ connq_connect (struct connq *cq, int noblock)
 
   /* Check for listeners after we've locked CQ for good.  */
 
-  if (noblock
+  if (noblock && ! cq->closed
       && cq->count + cq->num_connectors >= cq->max + cq->num_listeners)
     /* We are in non-blocking mode and would have to wait to secure an
        entry in the listen queue.  */
@@ -289,7 +293,8 @@ connq_connect (struct connq *cq, int noblock)
       return EWOULDBLOCK;
     }
 
-  while (cq->count + cq->num_connectors >= cq->max + cq->num_listeners)
+  while (! cq->closed
+	 && cq->count + cq->num_connectors >= cq->max + cq->num_listeners)
     /* The queue is full and there is no immediate listener to service
        us.  Block until we can get a slot.  */
     if (pthread_hurd_cond_wait_np (&cq->connectors, &cq->lock))
@@ -299,6 +304,12 @@ connq_connect (struct connq *cq, int noblock)
 	pthread_mutex_unlock (&cq->lock);
 	return EINTR;
       }
+
+  if (cq->closed)
+    {
+      pthread_mutex_unlock (&cq->lock);
+      return ECONNREFUSED;
+    }
 
   /* The place is ours.  */
   cq->num_connectors ++;
@@ -318,6 +329,12 @@ connq_connect_complete (struct connq *cq, struct sock *sock)
   struct connq_request *req;
 
   pthread_mutex_lock (&cq->lock);
+
+  if (cq->closed)
+    {
+      pthread_mutex_unlock (&cq->lock);
+      return ECONNREFUSED;
+    }
 
   if (cq->free_requests)
     {
@@ -370,6 +387,37 @@ connq_connect_cancel (struct connq *cq)
   pthread_mutex_unlock (&cq->lock);
 }
 
+/* No listener will come any more: refuse the connects which wait for a
+   place, and those which come after.  The requests which are queued stay,
+   for the caller to take with connq_take.  */
+void
+connq_close (struct connq *cq)
+{
+  pthread_mutex_lock (&cq->lock);
+  cq->closed = 1;
+  pthread_cond_broadcast (&cq->connectors);
+  pthread_mutex_unlock (&cq->lock);
+}
+
+/* Take the next queued request from CQ without waiting, and return its
+   socket, or NULL when there is none.  */
+struct sock *
+connq_take (struct connq *cq)
+{
+  struct sock *sock = NULL;
+
+  pthread_mutex_lock (&cq->lock);
+  if (cq->count > 0)
+    {
+      struct connq_request *req = connq_request_dequeue (cq);
+      sock = req->sock;
+      connq_request_free (cq, req);
+    }
+  pthread_mutex_unlock (&cq->lock);
+
+  return sock;
+}
+
 /* Set CQ's queue length to LENGTH.  */
 error_t
 connq_set_length (struct connq *cq, int max)

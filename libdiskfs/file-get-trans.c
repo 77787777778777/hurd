@@ -78,6 +78,11 @@ diskfs_S_file_get_translator (struct protid *cred,
     {
       unsigned int len = sizeof _HURD_SYMLINK + np->dn_stat.st_size + 1;
       assert_backtrace (diskfs_shortcut_symlink);
+      if (np->dn_stat.st_size > FSHELP_SYMLINK_MAX)
+	{
+	  err = ENAMETOOLONG;
+	  goto out;
+	}
       if (len > *translen)
 	{
 	  *trans = mmap (0, len, PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);

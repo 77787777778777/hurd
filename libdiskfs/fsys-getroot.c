@@ -113,10 +113,15 @@ diskfs_S_fsys_getroot (struct diskfs_control *pt,
   if (type == S_IFLNK && !(flags & (O_NOLINK | O_NOTRANS)))
     {
       /* Handle symlink interpretation */
-      char pathbuf[diskfs_root_node->dn_stat.st_size + 1];
+      string_t pathbuf;
 
-      err = _diskfs_read_symlink (diskfs_root_node, pathbuf, 0);
-      pathbuf[diskfs_root_node->dn_stat.st_size] = '\0';
+      if (diskfs_root_node->dn_stat.st_size >= sizeof pathbuf)
+	err = ENAMETOOLONG;
+      else
+	{
+	  err = _diskfs_read_symlink (diskfs_root_node, pathbuf, 0);
+	  pathbuf[diskfs_root_node->dn_stat.st_size] = '\0';
+	}
 
       pthread_mutex_unlock (&diskfs_root_node->lock);
       pthread_rwlock_unlock (&diskfs_fsys_lock);

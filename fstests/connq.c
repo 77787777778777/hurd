@@ -435,6 +435,196 @@ spin_roomy (void)
   return spin (128);
 }
 
+/* A server which holds a queue of five, with ten more clients waiting for a
+   place, and then gives up without accepting: it closes its socket, or it
+   exits.  Every client has to hear of it: a waiting connect fails, and one
+   which was queued reads the end or an error.  */
+static int
+server_gone (int closes)
+{
+  int ready[2], leave[2], report[2];
+  int refused = 0, ended = 0, odd = 0, got;
+  char byte;
+  double end;
+
+  if (pipe (ready) || pipe (leave) || pipe (report))
+    return 0;
+  if (fork () == 0)
+    {
+      int s = listener (4, 0);
+
+      (void) !write (ready[1], "", 1);
+      (void) !read (leave[0], &byte, 1);
+      if (closes)
+        {
+          close (s);
+          sleep (30);
+        }
+      _exit (0);
+    }
+  /* The clients have no descriptor of the listening socket.  */
+  (void) !read (ready[0], &byte, 1);
+  for (int i = 0; i < 15; i++)
+    if (fork () == 0)
+      {
+        int t = socket (AF_UNIX, SOCK_STREAM, 0);
+
+        if (connect (t, (struct sockaddr *) &addr, sizeof addr))
+          byte = errno == ECONNREFUSED ? 'r' : 'o';
+        else
+          {
+            ssize_t n = read (t, &byte, 1);
+
+            byte = n == 0 || (n < 0 && errno == ECONNRESET) ? 'z' : 'o';
+          }
+        (void) !write (report[1], &byte, 1);
+        _exit (0);
+      }
+  sleep (2);
+  (void) !write (leave[1], "", 1);
+  fcntl (report[0], F_SETFL, O_NONBLOCK);
+  for (end = now () + 5; refused + ended + odd < 15 && now () < end; )
+    if ((got = read (report[0], &byte, 1)) == 1)
+      {
+        refused += byte == 'r';
+        ended += byte == 'z';
+        odd += byte == 'o';
+      }
+    else
+      usleep (10000);
+  printf ("15 clients: %d refused, %d ended, %d otherwise, %d hear nothing",
+          refused, ended, odd, 15 - refused - ended - odd);
+  return refused == 10 && ended == 5;
+}
+
+/* A server which is killed while it sits in accept, and clients which come
+   afterwards.  Each has to hear of it.  */
+static int
+server_killed_in_accept (void)
+{
+  int report[2], refused = 0, ended = 0, odd = 0, got;
+  pid_t server;
+  char byte;
+  double end;
+  int s = listener (4, 0);
+
+  server = fork ();
+  if (server == 0)
+    {
+      accept (s, 0, 0);
+      _exit (0);
+    }
+  close (s);
+  sleep (1);
+  kill (server, SIGKILL);
+  waitpid (server, 0, 0);
+  sleep (1);
+  if (pipe (report))
+    return 0;
+  for (int i = 0; i < 8; i++)
+    if (fork () == 0)
+      {
+        int t = socket (AF_UNIX, SOCK_STREAM, 0);
+
+        if (connect (t, (struct sockaddr *) &addr, sizeof addr))
+          byte = errno == ECONNREFUSED ? 'r' : 'o';
+        else
+          {
+            ssize_t n = read (t, &byte, 1);
+
+            byte = n == 0 || (n < 0 && errno == ECONNRESET) ? 'z' : 'o';
+          }
+        (void) !write (report[1], &byte, 1);
+        _exit (0);
+      }
+  fcntl (report[0], F_SETFL, O_NONBLOCK);
+  for (end = now () + 5; refused + ended + odd < 8 && now () < end; )
+    if ((got = read (report[0], &byte, 1)) == 1)
+      {
+        refused += byte == 'r';
+        ended += byte == 'z';
+        odd += byte == 'o';
+      }
+    else
+      usleep (10000);
+  printf ("8 clients: %d refused, %d ended, %d otherwise, %d hear nothing",
+          refused, ended, odd, 8 - refused - ended - odd);
+  return refused + ended == 8;
+}
+
+/* A client which connects while the server closes its socket.  Whether the
+   connect fails or not, it may not be told on a second try that it is
+   connected when the first said that it was not.  The second try goes to
+   another server: the first socket is gone, and a connect to it is refused
+   before the client's socket is looked at.  This meets the moment only when
+   connect takes long.  */
+static int
+closed_during_connect (void)
+{
+  int s = listener (4, 0), report[2], got;
+  struct sockaddr_un other = addr;
+  int s2 = socket (AF_UNIX, SOCK_STREAM, 0);
+  char byte = 0;
+  double end;
+
+  strcpy (other.sun_path, "connq2.sock");
+  unlink (other.sun_path);
+  if (s2 < 0 || bind (s2, (struct sockaddr *) &other, sizeof other)
+      || listen (s2, 4) || pipe (report))
+    return 0;
+  if (fork () == 0)
+    {
+      int t = socket (AF_UNIX, SOCK_STREAM, 0);
+
+      close (s);
+      close (s2);
+      if (connect (t, (struct sockaddr *) &addr, sizeof addr))
+        {
+          int first = errno;
+
+          if (connect (t, (struct sockaddr *) &other, sizeof other) == 0)
+            byte = first == ECONNREFUSED ? 'r' : 'o';
+          else
+            byte = errno == EISCONN ? 'i' : 'o';
+        }
+      else
+        {
+          ssize_t n = read (t, &byte, 1);
+
+          byte = n == 0 || (n < 0 && errno == ECONNRESET) ? 'z' : 'o';
+        }
+      (void) !write (report[1], &byte, 1);
+      _exit (0);
+    }
+  usleep (500000);
+  close (s);
+  fcntl (report[0], F_SETFL, O_NONBLOCK);
+  byte = 0;
+  for (end = now () + 8; (got = read (report[0], &byte, 1)) != 1 && now () < end; )
+    usleep (10000);
+  if (got != 1)
+    printf ("the client hears nothing");
+  else
+    printf ("the client: %s",
+            byte == 'z' ? "connected, then the end of the stream"
+            : byte == 'r' ? "refused, and connected elsewhere on a second try"
+            : byte == 'i' ? "refused, then told that it is connected"
+            : "something else");
+  return got == 1 && (byte == 'z' || byte == 'r');
+}
+
+static int
+listener_closed (void)
+{
+  return server_gone (1);
+}
+
+static int
+server_exits (void)
+{
+  return server_gone (0);
+}
+
 static const struct
 {
   const char *name;
@@ -454,6 +644,10 @@ static const struct
   { "storm", storm },
   { "spin-full", spin_full },
   { "spin-roomy", spin_roomy },
+  { "closed-during-connect", closed_during_connect },
+  { "listener-closed", listener_closed },
+  { "server-exits", server_exits },
+  { "server-killed-in-accept", server_killed_in_accept },
 };
 
 int

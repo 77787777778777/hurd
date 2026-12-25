@@ -84,7 +84,8 @@ netfs_S_io_read (struct protid *user,
 	}
       else if (amount < size || start > 0)
 	{
-	  char *whole_link = malloc (size);
+	  /* Some file systems write a null behind the target.  */
+	  char *whole_link = malloc (size + 1);
 	  err = (whole_link
 		 ? netfs_attempt_readlink (user->user, node, whole_link)
 		 : ENOMEM);

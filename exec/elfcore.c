@@ -28,7 +28,7 @@
 #include <sys/utsname.h>
 #include <sys/procfs.h>
 #include <stddef.h>
-#include <alloca.h>
+#include <stdlib.h>
 
 #define ELF_CLASS	PASTE (ELFCLASS, __ELF_NATIVE_CLASS)
 #define PASTE(a, b)	PASTE_1 (a, b)
@@ -242,7 +242,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
 {
   static float host_memory_size = -1.0;
   error_t err;
-  ElfW(Phdr) *phdrs, *ph;
+  ElfW(Phdr) *phdrs = NULL, *ph;
   ElfW(Ehdr) hdr =		/* ELF header for the core file.  */
   {
     .e_ident =
@@ -325,12 +325,20 @@ dump_core (task_t task, file_t file, off_t corelimit,
 
     vm_address_t region_address, last_region_address, last_region_end;
     vm_prot_t last_protection;
+    /* A task can have thousands of regions, too many for the stack of the
+       thread which runs this.  */
 #define RECORD_LAST_REGION do {						      \
     if (last_region_end > last_region_address				      \
-	&& last_protection != VM_PROT_NONE)				      \
-      record_last_region (alloca (sizeof (struct vm_region_list))); } while (0)
-    inline void record_last_region (struct vm_region_list *region)
+	&& last_protection != VM_PROT_NONE				      \
+	&& ! record_last_region (malloc (sizeof (struct vm_region_list))))    \
+      {									      \
+	err = ENOMEM;							      \
+	goto out;							      \
+      } } while (0)
+    inline int record_last_region (struct vm_region_list *region)
       {
+	if (region == NULL)
+	  return 0;
 	*tailp = region;
 	tailp = &region->next;
 	region->next = NULL;
@@ -338,6 +346,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
 	region->length = last_region_end - last_region_address;
 	region->protection = last_protection;
 	++nregions;
+	return 1;
       }
 
     region_address = last_region_address = last_region_end = VM_MIN_ADDRESS;
@@ -364,7 +373,7 @@ dump_core (task_t task, file_t file, off_t corelimit,
 	if (err == KERN_NO_SPACE)
 	  break;
 	if (err != KERN_SUCCESS)
-	  return err;
+	  goto out;
 
 	if (protection == last_protection && region_address == last_region_end)
 	  /* This region is contiguous with and indistinguishable from
@@ -388,17 +397,24 @@ dump_core (task_t task, file_t file, off_t corelimit,
   offset = sizeof hdr + ((nregions + 1) * sizeof *phdrs);
 
   /* Final check for tiny core limit.  From now on, we will simply truncate
-     the file at CORELIMIT but not change the contents of what we write.  */
-  if (corelimit >= 0 && corelimit < offset)
-    return EFBIG;
+     the file at CORELIMIT but not change the contents of what we write.
+     And the file header has only 16 bits for the number of regions.  */
+  if ((corelimit >= 0 && corelimit < offset) || nregions + 1 >= PN_XNUM)
+    {
+      err = EFBIG;
+      goto out;
+    }
 
   /* Now we can complete the file header and write it.  */
   hdr.e_phnum = nregions + 1;
   err = io_write (file, (char *) &hdr, sizeof hdr, 0, &wrote);
   if (err)
-    return err;
+    goto out;
   if (wrote < sizeof hdr)
-    return EGRATUITOUS;		/* XXX */
+    {
+      err = EGRATUITOUS;	/* XXX */
+      goto out;
+    }
 
   /* Now we can write the various notes.  */
   notestart = offset;
@@ -410,11 +426,11 @@ dump_core (task_t task, file_t file, off_t corelimit,
       err = WRITE_NOTE (NT_UTSNAME, note);
   }
   if (err || (corelimit >= 0 && corelimit <= offset))
-    return err;
+    goto out;
 
   err = proc_task2pid (procserver, task, &pid);
   if (err)
-    return err;
+    goto out;
 
   /* Make sure we have the total RAM size of the host.
      We only do this once, assuming that it won't change.
@@ -553,13 +569,13 @@ dump_core (task_t task, file_t file, off_t corelimit,
     err = WRITE_NOTE (NT_PSTATUS, pstatus) ?: err;
   }
   if (err || (corelimit >= 0 && corelimit <= offset))
-    return err;
+    goto out;
 
   /* Now examine all the threads in the task.
      For each thread we produce one or more notes.  */
   err = task_threads (task, &threads, &nthreads);
   if (err)
-    return err;
+    goto out;
   for (i = 0; i < nthreads; ++i)
     {
       DEFINE_NOTE (lwpstatus_t) note;
@@ -589,11 +605,16 @@ dump_core (task_t task, file_t file, off_t corelimit,
     mach_port_deallocate (mach_task_self (), threads[i++]);
   munmap (threads, nthreads * sizeof *threads);
   if (err || (corelimit >= 0 && corelimit <= offset))
-    return err;
+    goto out;
 
   /* Make an array of program headers and fill them in.
      The first one describes the note segment.  */
-  ph = phdrs = alloca ((nregions + 1) * sizeof *phdrs);
+  ph = phdrs = malloc ((nregions + 1) * sizeof *phdrs);
+  if (phdrs == NULL)
+    {
+      err = ENOMEM;
+      goto out;
+    }
 
   memset (ph, 0, sizeof *ph);
   ph->p_type = PT_NOTE;
@@ -680,5 +701,12 @@ dump_core (task_t task, file_t file, off_t corelimit,
   err = io_write (file, (char *) phdrs, (nregions + 1) * sizeof phdrs[0],
 		  sizeof hdr, &wrote);
 
+ out:
+  free (phdrs);
+  while ((r = regions) != NULL)
+    {
+      regions = r->next;
+      free (r);
+    }
   return err;
 }

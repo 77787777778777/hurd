@@ -1534,10 +1534,11 @@ S_proc_get_code (struct proc *callerp,
 
 /* Roll back a proc record created by new_proc() in
    S_mach_notify_new_task when the namespace relay is dropped, so the
-   record, its pid/task hash entries, and its process-group membership
-   do not leak.  Unlike process_has_exited(), no SIGCHLD is sent: we
-   are undoing our own creation, not reporting a death.  The task port
-   itself is left alone; callers release the parameter rights.
+   record, its pid/task hash entries, task reference, and process-group
+   membership do not leak.  Unlike process_has_exited(), no SIGCHLD is
+   sent: we are undoing our own creation, not reporting a death.  The
+   parameter rights of the notification are left alone; callers release
+   them (or let the server loop release them with the request).
 
    Caller must hold global_lock (the MIG demuxer does): the p_dead
    check below is therefore atomic w.r.t. process_has_exited(),
@@ -1604,6 +1605,10 @@ rollback_new_proc (struct proc *childp, int namespace_copied)
   /* Quiet: do not SIGHUP init's group for a record that never
      really lived there. */
   leave_pgrp_quiet (childp);
+
+  /* The record's reference to the task goes with it.  */
+  mach_port_deallocate (mach_task_self (), childp->p_task);
+  childp->p_task = MACH_PORT_NULL;
 
   /* Destroy the port right rather than freeing here: other
      threads may still hold payload refs (queued messages, RPC
@@ -1712,99 +1717,52 @@ S_mach_notify_new_task (struct port_info *notify,
       mach_port_t namespace_before = childp->p_task_namespace;
       int attempt;
 
-      /* Tasks in a task namespace are not expected to call
-	 proc_child, so we do it on their behalf.  */
+      /* Tasks in a task namespace are not expected to call proc_child, so
+	 we do it on their behalf.  It takes over a reference to TASK, but
+	 only when it succeeds.  */
       err = mach_port_mod_refs (mach_task_self (), task,
 				MACH_PORT_RIGHT_SEND, +1);
-      if (err)
+      if (! err)
 	{
-	  if (needs_task_dealloc)
-	    {
-	      rollback_new_proc (childp, 0);
-	      mach_port_deallocate (mach_task_self (), task);
-	    }
-	  else
-	    /* A pre-existing record still owns the parameter right
-	       passed in with this notification.  */
+	  err = S_proc_child (parentp, task);
+	  if (err)
 	    mach_port_deallocate (mach_task_self (), task);
-	  mach_port_deallocate (mach_task_self (), parent);
-
-	  if (relay_dest_dead (err))
-	    {
-	      log_relay_drop (err, "proc_child");
-	      return 0;
-	    }
-	  return err;
 	}
 
-      /* Link the child up.  proc is an essential server: the
-	 assert_perror this replaces killed it (rebooting the
-	 guest) whenever this notification raced namespace
-	 teardown -- the kernel logs "looked up a bogus port" for
-	 the relay below in that case.  EBUSY means the child
-	 already linked itself up, which is success here.  A dead
-	 destination (bogus namespace port) is logged and dropped
-	 after bounded retries; any other failure propagates.
-	 S_proc_child consumes TASK only on its success tail, so
-	 the drop path releases it along with PARENT and rolls
-	 back any proc record we created.  */
-      err = S_proc_child (parentp, task);
       if (err && err != EBUSY)
 	{
-	  int namespace_copied =
-	    needs_task_dealloc
-	    && !MACH_PORT_VALID (namespace_before)
-	    && MACH_PORT_VALID (childp->p_task_namespace);
+	  /* The child could not be linked into the namespace, so nothing
+	     can be relayed for it.  Drop the relay here rather than
+	     returning ERR: for a simpleroutine with RetCode != 0 the
+	     server loop calls mach_msg_destroy on the request and
+	     releases TASK and PARENT a second time (destroying the
+	     creator's own p_task name when it is the last reference).
+	     Release the parameter rights once and return 0.  */
 	  if (needs_task_dealloc)
-	    rollback_new_proc (childp, namespace_copied);
+	    rollback_new_proc (childp, ! MACH_PORT_VALID (namespace_before)
+				       && MACH_PORT_VALID (childp->p_task_namespace));
+	  log_relay_drop (err, "proc_child");
 	  mach_port_deallocate (mach_task_self (), task);
 	  mach_port_deallocate (mach_task_self (), parent);
-	  if (relay_dest_dead (err))
-	    {
-	      log_relay_drop (err, "proc_child");
-	      return 0;
-	    }
-	  return err;
-	}
-
-      /* Relay the notification (consumes TASK and PARENT).
-	 Scoped tolerance: only a dead destination (bogus namespace
-	 port) is dropped, after bounded retries for the transient
-	 teardown race; other errors propagate instead of being
-	 silently swallowed.  Each attempt needs fresh +1 refs
-	 because a failed send consumes its MOVE_SEND rights.  */
-      for (attempt = 0; attempt < RELAY_MAX_ATTEMPTS; attempt++)
-	{
-	  if (attempt > 0)
-	    {
-	      err = mach_port_mod_refs (mach_task_self (), task,
-					MACH_PORT_RIGHT_SEND, +1);
-	      if (!err)
-		err = mach_port_mod_refs (mach_task_self (), parent,
-					  MACH_PORT_RIGHT_SEND, +1);
-	      if (err)
-		{
-		  mach_port_deallocate (mach_task_self (), task);
-		  mach_port_deallocate (mach_task_self (), parent);
-		  break;
-		}
-	    }
-	  err = mach_notify_new_task (childp->p_task_namespace, task, parent);
-	  if (!err)
-	    return 0;
-	  if (!relay_dest_dead (err))
-	    return err;
-	  /* Dead destination: retry with fresh refs (loop top),
-	     consuming this attempt's rights on failure.  On the
-	     final attempt the rights are already consumed by the
-	     failed send, so nothing remains to release. */
-	}
-      if (relay_dest_dead (err))
-	{
-	  log_relay_drop (err, "namespace relay");
 	  return 0;
 	}
-      return err;
+
+      /* Relay the notification.  This consumes TASK and PARENT, unless the
+	 destination is dead: the kernel then has not touched the message.
+	 A dead destination is dropped rather than letting the assert_perror
+	 this replaces kill proc, an essential server, and reboot the guest.  */
+      for (attempt = 0; attempt < RELAY_MAX_ATTEMPTS; attempt++)
+	{
+	  err = mach_notify_new_task (childp->p_task_namespace, task, parent);
+	  if (! err)
+	    return 0;
+	  if (! relay_dest_dead (err))
+	    return err;
+	}
+      log_relay_drop (err, "namespace relay");
+      mach_port_deallocate (mach_task_self (), task);
+      mach_port_deallocate (mach_task_self (), parent);
+      return 0;
     }
 
   /* The tasks of a task namespace have a proc server of their own, which

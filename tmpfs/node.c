@@ -20,6 +20,7 @@
 #include "tmpfs.h"
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <fcntl.h>
 #include <mach/mach4.h>
 #include <hurd/hurd_types.h>
@@ -452,9 +453,27 @@ diskfs_truncate (struct node *np, off_t size)
   if (default_pager == MACH_PORT_NULL)
     return EIO;
 
+  /* The part of a partial page after the new end of the file must read as
+     zeros when the file grows again.  Clear it in the page itself before
+     the size shrinks: a page which is absent or clean is not brought back
+     by the pager's size change, and asking the pager for a byte limit
+     inside a page makes it clear whatever is later written past that byte
+     when the page is written out.  */
+  if (np->dn->u.reg.memobj != MACH_PORT_NULL
+      && (size % vm_page_size) != 0)
+    {
+      size_t amount = round_page (size) - size;
+      char zeros[amount];
+      error_t err;
+
+      memset (zeros, 0, amount);
+      err = diskfs_node_rdwr (np, zeros, size, amount, 1, 0, 0);
+      if (err)
+	return err;
+    }
+
   np->dn_stat.st_size = size;
 
-  off_t set_size = size;
   size = round_page (size);
 
   /* diskfs_drop_node truncates an unlinked file to zero once its last
@@ -466,7 +485,7 @@ diskfs_truncate (struct node *np, off_t size)
   if (np->dn->u.reg.memobj != MACH_PORT_NULL
       && !(size == 0 && np->cache_id == 0))
     {
-      error_t err = default_pager_object_set_size (np->dn->u.reg.memobj, set_size);
+      error_t err = default_pager_object_set_size (np->dn->u.reg.memobj, size);
       if (err == MIG_BAD_ID)
 	/* This is an old default pager.  We have no way to truncate the
 	   memory object.  Note that the behavior here will be wrong in

@@ -374,6 +374,8 @@ dump_core (task_t task, file_t file, off_t corelimit,
 	  break;
 	if (err != KERN_SUCCESS)
 	  goto out;
+	if (MACH_PORT_VALID (object_name))
+	  mach_port_deallocate (mach_task_self (), object_name);
 
 	if (protection == last_protection && region_address == last_region_end)
 	  /* This region is contiguous with and indistinguishable from

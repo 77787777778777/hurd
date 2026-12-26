@@ -110,7 +110,8 @@ struct pipe
      further writes blocking.  */
   size_t write_limit;
 
-  /* Write requests of less than this much are always done atomically.  */
+  /* Write requests of up to this much are always done atomically, unless
+     PIPE_SPLITS is set.  */
   size_t write_atomic;
 
   pthread_mutex_t lock;
@@ -127,11 +128,17 @@ struct pipe
 
 /* Pipe flags.  */
 #define PIPE_BROKEN	0x1	/* This pipe isn't connected.  */
+#define PIPE_SPLITS	0x2	/* Any write may be split, as on a stream
+				   socket.  */
 
 
 extern size_t pipe_readable (struct pipe *pipe, int data_only);
 
 extern int pipe_is_readable (struct pipe *pipe, int data_only);
+
+extern size_t pipe_room (struct pipe *pipe);
+
+extern size_t pipe_atomic (struct pipe *pipe);
 
 extern error_t pipe_wait_readable (struct pipe *pipe, int noblock, int data_only);
 
@@ -185,6 +192,26 @@ pipe_is_readable (struct pipe *pipe, int data_only)
   return packet != NULL;
 }
 
+/* Returns the number of bytes which PIPE has room for.  Its limit may have
+   been lowered below what it holds.  */
+PIPE_EI size_t
+pipe_room (struct pipe *pipe)
+{
+  size_t readable = pipe_readable (pipe, 1);
+  return readable < pipe->write_limit ? pipe->write_limit - readable : 0;
+}
+
+/* Returns the largest number of bytes which is written to PIPE as a whole or
+   not at all.  */
+PIPE_EI size_t
+pipe_atomic (struct pipe *pipe)
+{
+  if (pipe->flags & PIPE_SPLITS)
+    return 1;
+  return (pipe->write_atomic < pipe->write_limit
+	  ? pipe->write_atomic : pipe->write_limit);
+}
+
 /* Waits for PIPE to be readable, or an error to occur.  If NOBLOCK is true,
    this operation will return EWOULDBLOCK instead of blocking when no data is
    immediately available.  If DATA_ONLY is true, then `control' packets are
@@ -220,15 +247,15 @@ pipe_select_readable (struct pipe *pipe, struct timespec *tsp, int data_only)
   return err;
 }
 
-/* Block until at least AMOUNT data can be written to PIPE.  If NOBLOCK is true,
-   then EWOULDBLOCK is returned instead of blocking if this can't be done
-   immediately.  */
+/* Block until at least AMOUNT data can be written to PIPE; an empty pipe is
+   as good as it gets.  If NOBLOCK is true, then EWOULDBLOCK is returned
+   instead of blocking if this can't be done immediately.  */
 PIPE_EI error_t
 pipe_wait_writable_amount (struct pipe *pipe, int noblock, size_t amount)
 {
   if (pipe->flags & PIPE_BROKEN)
     return EPIPE;
-  while (pipe_readable (pipe, 1) + amount >= pipe->write_limit)
+  while (pipe_room (pipe) < amount && pipe_readable (pipe, 1) > 0)
     {
       if (noblock)
 	return EWOULDBLOCK;
@@ -240,24 +267,23 @@ pipe_wait_writable_amount (struct pipe *pipe, int noblock, size_t amount)
   return 0;
 }
 
-/* Block until data can be written to PIPE.  If NOBLOCK is true, then
-   EWOULDBLOCK is returned instead of blocking if this can't be done
-   immediately.  */
+/* Block until any small write to PIPE can be done as a whole.  If NOBLOCK is
+   true, then EWOULDBLOCK is returned instead of blocking if this can't be
+   done immediately.  */
 PIPE_EI error_t
 pipe_wait_writable (struct pipe *pipe, int noblock)
 {
-  return pipe_wait_writable_amount (pipe, noblock, 1);
+  return pipe_wait_writable_amount (pipe, noblock, pipe_atomic (pipe));
 }
 
-/* Block until some data can be written to PIPE.  This call only returns once
+/* Block until any small write to PIPE can be done.  This call only returns once
    threads waiting using pipe_wait_writable have been woken and given a
    chance to write, and if there is still space available thereafter.  */
 PIPE_EI error_t
 pipe_select_writable (struct pipe *pipe, struct timespec *tsp)
 {
   error_t err = 0;
-  while (! (pipe->flags & PIPE_BROKEN)
-	 && pipe_readable (pipe, 1) >= pipe->write_limit)
+  while (pipe_wait_writable (pipe, 1) == EWOULDBLOCK)
     {
       /* Wait on pending_write_selects, not pending_writes (the plain
 	 writer condvar): the two waiter classes have different wakeup

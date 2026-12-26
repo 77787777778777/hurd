@@ -85,7 +85,7 @@ pipe_create (struct pipe_class *class, struct pipe **pipe)
   new->flags = 0;
   new->class = class;
   new->write_limit = 16*1024;
-  new->write_atomic = 16*1024;
+  new->write_atomic = 4*1024;
 
   memset (&new->read_time, 0, sizeof(new->read_time));
   memset (&new->write_time, 0, sizeof(new->write_time));
@@ -398,6 +398,35 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
   return err;
 }
 
+/* The number of datagrams without data which a pipe holds.  */
+#define PIPE_EMPTY_MAX	16
+
+/* Block until another datagram without data can be queued in PIPE.  They need
+   no room, so its limit does not keep their number down, but each of them
+   takes some of our memory.  If NOBLOCK is true, then EWOULDBLOCK is returned
+   instead of blocking.  */
+static error_t
+pipe_wait_empty (struct pipe *pipe, int noblock)
+{
+  while (1)
+    {
+      struct packet *packet;
+      int empty = 0;
+
+      if (pipe->flags & PIPE_BROKEN)
+	return EPIPE;
+      for (packet = pipe->queue->head; packet; packet = packet->next)
+	if (packet->type == PACKET_TYPE_DATA && packet_readable (packet) == 0)
+	  empty++;
+      if (empty < PIPE_EMPTY_MAX)
+	return 0;
+      if (noblock)
+	return EWOULDBLOCK;
+      if (pthread_hurd_cond_wait_np (&pipe->pending_writes, &pipe->lock))
+	return EINTR;
+    }
+}
+
 /* Writes up to LEN bytes of DATA, to PIPE, which should be locked, and
    returns the amount written in AMOUNT.  If present, the information in
    CONTROL & PORTS is written in a preceding control packet.  If an error is
@@ -409,32 +438,34 @@ pipe_send (struct pipe *pipe, int noblock, void *source,
 	   const mach_port_t *ports, size_t num_ports,
 	   size_t *amount)
 {
+  int stream = pipe->class->sock_type == SOCK_STREAM;
   error_t err;
   size_t done;
 
-  /* Nothing to do.  */
-  if (data_len == 0 && control_len == 0 && num_ports == 0)
+  if (stream && data_len == 0)
+    /* Nothing to do.  Control data alone would look like the end of the
+       stream to a reader, so it is dropped, as other systems do.  */
     {
+      while (num_ports-- > 0)
+	mach_port_deallocate (mach_task_self (), *ports++);
       *amount = 0;
       return 0;
     }
 
-  err = pipe_wait_writable (pipe, noblock);
+  if (! stream && data_len > pipe->write_limit)
+    return EMSGSIZE;
+
+  /* A datagram goes as a whole, and so does a small write.  Wait for all of
+     the room before anything is queued: PIPE is unlocked meanwhile, and
+     nobody may see control data whose data is still to come.  */
+  if (data_len == 0)
+    err = pipe_wait_empty (pipe, noblock);
+  else
+    err = pipe_wait_writable_amount (pipe, noblock,
+				     ! stream || data_len <= pipe_atomic (pipe)
+				     ? data_len : 1);
   if (err)
     return err;
-
-  if (noblock)
-    {
-      size_t left = pipe->write_limit - pipe_readable (pipe, 1);
-      if (left < data_len)
-	{
-	  if (pipe->class->sock_type != SOCK_STREAM
-              || data_len <= pipe->write_atomic)
-	    return EWOULDBLOCK;
-	  else
-	    data_len = left;
-	}
-    }
 
   if (control_len > 0 || num_ports > 0)
     /* Write a control packet.  */
@@ -493,41 +524,13 @@ pipe_send (struct pipe *pipe, int noblock, void *source,
     }
 
   done = 0;
-  do
+  while (1)
     {
-      size_t todo = data_len - done, piece;
-      size_t partial_amount;
+      size_t piece = data_len - done, partial_amount;
 
-      while(1)
-	{
-	  size_t left = pipe->write_limit - pipe_readable (pipe, 1);
-
-	  piece = todo;
-
-	  if (piece > left)
-	    {
-	      if (pipe->class->sock_type == SOCK_STREAM)
-		/* Can't write it all, split.  */
-		piece = left;
-	      else
-		/* Can't write it in a single packet, wait.  */
-		piece = 0;
-	    }
-	  if (piece)
-	    /* Ok, can progress.  */
-	    break;
-
-	  if (!noblock)
-	    {
-	      /* No room, wait for people to consume enough.  */
-	      size_t amount = pipe->class->sock_type == SOCK_STREAM ? 1 : todo;
-	      err = pipe_wait_writable_amount (pipe, 0, amount);
-	      if (err)
-		break;
-	    }
-	}
-      if (err)
-	break;
+      if (stream && piece > pipe_room (pipe))
+	/* Can't write it all, split.  */
+	piece = pipe_room (pipe);
 
       err = (*pipe->class->write)(pipe->queue, source, data + done, piece,
 				  &partial_amount);
@@ -557,10 +560,17 @@ pipe_send (struct pipe *pipe, int noblock, void *source,
 	  pthread_cond_broadcast (&pipe->pending_read_selects);
 	  pipe_select_cond_broadcast (pipe);
 	}
-    }
-  while (!noblock && !err && done < data_len);
 
-  if (done)
+      if (err || noblock || done == data_len)
+	break;
+
+      /* No room, wait for people to consume enough.  */
+      err = pipe_wait_writable_amount (pipe, 0, 1);
+      if (err)
+	break;
+    }
+
+  if (done || ! err)
     {
       /* We have done some of it, we have to report it even in case of
 	 errors. */

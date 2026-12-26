@@ -30,6 +30,7 @@
 #include <argp.h>
 #include <argz.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <assert-backtrace.h>
 #include <pthread.h>
 
@@ -752,6 +753,11 @@ main (int argc, char **argv)
   mach_port_t bootstrap;
 
   argp_parse (&crash_argp, argc, argv, 0,0,0);
+
+  /* When this server crashes itself, it must end without a core file.  It
+     would ask itself for one, and the first step of that is to suspend the
+     task.  Then every program which crashes later would wait for ever.  */
+  setrlimit (RLIMIT_CORE, &(struct rlimit) { 0, 0 });
 
   task_get_bootstrap_port (mach_task_self (), &bootstrap);
   if (bootstrap == MACH_PORT_NULL)

@@ -224,6 +224,12 @@ io_select_common (struct sock_user *user,
 	      return err;
 	    }
 	}
+      else
+	/* Nothing else ever happens here: wait until the time is up.  */
+	{
+	  ports_interrupt_self_on_port_death (user, reply);
+	  err = pipe_pair_select (NULL, NULL, tsp, select_type, 1);
+	}
     }
   else
     /* Sock is a normal read/write socket.  */

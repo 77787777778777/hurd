@@ -62,11 +62,20 @@ extern struct pipe_class *stream_pipe_class;
 extern struct pipe_class *dgram_pipe_class;
 extern struct pipe_class *seqpack_pipe_class;
 
+/* A thread waiting in pipe_pair_select.  */
+struct pipe_select_waiter
+{
+  pthread_mutex_t lock;		/* Taken after the lock of a pipe.  */
+  pthread_cond_t cond;
+  int woken;			/* True if one of its pipes has changed.  */
+};
+
+/* Its entry in the list of a pipe, one for each pipe it waits for.  */
 struct pipe_select_cond
 {
   struct pipe_select_cond *next;
   struct pipe_select_cond *prev;
-  pthread_cond_t cond;
+  struct pipe_select_waiter *waiter;
 };
 
 /* A unidirectional data pipe; it transfers data from READER to WRITER.  */
@@ -446,15 +455,13 @@ error_t pipe_recv (struct pipe *pipe, int noblock, unsigned *flags,
 #define pipe_read(pipe, noblock, source, data, data_len, amount) \
   pipe_recv (pipe, noblock, 0, source, data, data_len, amount, 0,0,0,0)
 
-/* Hold this lock before attempting to lock multiple pipes. */
-extern pthread_mutex_t pipe_multiple_lock;
-
 /* Return when either RPIPE is available for reading (if SELECT_READ is set
    in *SELECT_TYPE), or WPIPE is available for writing (if select_write is
    set in *SELECT_TYPE).  *SELECT_TYPE is modified to reflect which (or both)
    is now available.  DATA_ONLY should be true if only data packets should be
    waited for on RPIPE.  Neither RPIPE or WPIPE should be locked when calling
-   this function (unlike most pipe functions).  */
+   this function (unlike most pipe functions).  A pipe which *SELECT_TYPE
+   does not ask for may be NULL.  */
 error_t pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
 			  struct timespec *tsp, int *select_type,
 			  int data_only);

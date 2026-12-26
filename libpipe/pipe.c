@@ -65,8 +65,6 @@ pipe_timestamp (time_value_t *stamp)
     host_get_time (mach_host_self (), stamp);
 }
 
-/* Hold this lock before attempting to lock multiple pipes. */
-pthread_mutex_t pipe_multiple_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------------------------------------------------------------- */
 
@@ -178,24 +176,27 @@ pipe_remove_select_cond (struct pipe *pipe, struct pipe_select_cond *cond)
     }
 }
 
+/* Wake every thread in pipe_pair_select which waits for PIPE.  PIPE should be
+   locked, which also keeps the entries: they are on the threads' stacks.  */
 static void
 pipe_select_cond_broadcast (struct pipe *pipe)
 {
-  struct pipe_select_cond *cond, *last;
-
-  cond = pipe->pending_selects;
+  struct pipe_select_cond *cond = pipe->pending_selects;
 
   if (cond == NULL)
     return;
 
-  last = cond->prev;
-
   do
     {
-      pthread_cond_broadcast (&cond->cond);
+      struct pipe_select_waiter *waiter = cond->waiter;
+
+      pthread_mutex_lock (&waiter->lock);
+      waiter->woken = 1;
+      pthread_cond_signal (&waiter->cond);
+      pthread_mutex_unlock (&waiter->lock);
       cond = cond->next;
     }
-  while (cond != last);
+  while (cond != pipe->pending_selects);
 }
 
 /* Take any actions necessary when PIPE acquires its first writer.  */
@@ -281,6 +282,33 @@ void _pipe_wake_writers (struct pipe *pipe)
   pipe_select_cond_broadcast (pipe);
 }
 
+/* Return which of SELECT_TYPE is possible now, SELECT_READ on RPIPE and
+   SELECT_WRITE on WPIPE.  Neither pipe should be locked.  */
+static int
+pipe_pair_ready (struct pipe *rpipe, struct pipe *wpipe, int select_type,
+		 int data_only)
+{
+  int ready = 0;
+
+  if (select_type & SELECT_READ)
+    {
+      pthread_mutex_lock (&rpipe->lock);
+      if (pipe_wait_readable (rpipe, 1, data_only) != EWOULDBLOCK)
+	ready |= SELECT_READ;
+      pthread_mutex_unlock (&rpipe->lock);
+    }
+
+  if (select_type & SELECT_WRITE)
+    {
+      pthread_mutex_lock (&wpipe->lock);
+      if (pipe_wait_writable (wpipe, 1) != EWOULDBLOCK)
+	ready |= SELECT_WRITE;
+      pthread_mutex_unlock (&wpipe->lock);
+    }
+
+  return ready;
+}
+
 /* Return when either RPIPE is available for reading (if SELECT_READ is set
    in *SELECT_TYPE), or WPIPE is available for writing (if select_write is
    set in *SELECT_TYPE).  *SELECT_TYPE is modified to reflect which (or both)
@@ -308,75 +336,57 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
       pthread_mutex_unlock (&wpipe->lock);
     }
   else
-    /* ugh */
+    /* Both, or neither: that waits until TSP.  */
     {
-      int rpipe_blocked, wpipe_blocked;
-      struct pipe_select_cond pending_select;
-      size_t wlimit = wpipe->write_limit;
-      pthread_mutex_t *lock =
-	(wpipe == rpipe ? &rpipe->lock : &pipe_multiple_lock);
+      struct pipe_select_waiter waiter;
+      struct pipe_select_cond rcond = { .waiter = &waiter };
+      struct pipe_select_cond wcond = { .waiter = &waiter };
+      int ready;
 
-      pthread_cond_init (&pending_select.cond, NULL);
+      pthread_mutex_init (&waiter.lock, NULL);
+      pthread_cond_init (&waiter.cond, NULL);
+      waiter.woken = 0;
 
-      pthread_mutex_lock (lock);
-      if (rpipe == wpipe)
-	pipe_add_select_cond (rpipe, &pending_select);
-      else
+      if (*select_type)
 	{
 	  pthread_mutex_lock (&rpipe->lock);
-	  pthread_mutex_lock (&wpipe->lock);
-	  pipe_add_select_cond (rpipe, &pending_select);
-	  pipe_add_select_cond (wpipe, &pending_select);
-	}
-
-      rpipe_blocked =
-	! ((rpipe->flags & PIPE_BROKEN) || pipe_is_readable (rpipe, data_only));
-      wpipe_blocked =
-	! ((wpipe->flags & PIPE_BROKEN) || pipe_readable (wpipe, 1) < wlimit);
-      while (!err && rpipe_blocked && wpipe_blocked)
-	{
-	  if (rpipe != wpipe)
-	    {
-	      pthread_mutex_unlock (&rpipe->lock);
-	      pthread_mutex_unlock (&wpipe->lock);
-	    }
-	  err = pthread_hurd_cond_timedwait_np (&pending_select.cond, lock,
-						tsp);
-	  if (rpipe != wpipe)
-	    {
-	      pthread_mutex_lock (&rpipe->lock);
-	      pthread_mutex_lock (&wpipe->lock);
-	    }
-	  rpipe_blocked =
-	    ! ((rpipe->flags & PIPE_BROKEN)
-	       || pipe_is_readable (rpipe, data_only));
-	  wpipe_blocked =
-	    ! ((wpipe->flags & PIPE_BROKEN)
-	       || pipe_readable (wpipe, 1) < wlimit);
-	}
-
-      if (!err)
-	{
-	  if (rpipe_blocked)
-	    *select_type &= ~SELECT_READ;
-	  if (wpipe_blocked)
-	    *select_type &= ~SELECT_WRITE;
-	}
-
-      if (rpipe == wpipe)
-	pipe_remove_select_cond (rpipe, &pending_select);
-      else
-	{
-	  pipe_remove_select_cond (rpipe, &pending_select);
-	  pipe_remove_select_cond (wpipe, &pending_select);
+	  pipe_add_select_cond (rpipe, &rcond);
 	  pthread_mutex_unlock (&rpipe->lock);
+	  pthread_mutex_lock (&wpipe->lock);
+	  pipe_add_select_cond (wpipe, &wcond);
 	  pthread_mutex_unlock (&wpipe->lock);
 	}
-      pthread_mutex_unlock (lock);
-      /* The per-call condvar is detached from both pipes' lists above and
-	 no waiter can reference it any more, so destroy it before returning
-	 (the old code leaked the init on every blocking pair-select). */
-      pthread_cond_destroy (&pending_select.cond);
+
+      /* A change which comes after the look at the pipes, but before the
+	 wait, has set WAITER.woken.  */
+      while (! (ready = pipe_pair_ready (rpipe, wpipe, *select_type,
+					 data_only))
+	     && ! err)
+	{
+	  pthread_mutex_lock (&waiter.lock);
+	  while (! waiter.woken && ! err)
+	    err = pthread_hurd_cond_timedwait_np (&waiter.cond, &waiter.lock,
+						  tsp);
+	  waiter.woken = 0;
+	  pthread_mutex_unlock (&waiter.lock);
+	}
+
+      if (ready)
+	err = 0;
+
+      if (*select_type)
+	{
+	  pthread_mutex_lock (&rpipe->lock);
+	  pipe_remove_select_cond (rpipe, &rcond);
+	  pthread_mutex_unlock (&rpipe->lock);
+	  pthread_mutex_lock (&wpipe->lock);
+	  pipe_remove_select_cond (wpipe, &wcond);
+	  pthread_mutex_unlock (&wpipe->lock);
+	}
+
+      pthread_cond_destroy (&waiter.cond);
+      pthread_mutex_destroy (&waiter.lock);
+      *select_type = ready;
     }
 
   if (err == ETIMEDOUT)

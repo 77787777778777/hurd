@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include <hurd/pipe.h>
 
@@ -112,6 +113,8 @@ sock_create (struct pipe_class *pipe_class, mode_t mode, struct sock **sock)
       return err;
     }
 
+  if (pipe_class->sock_type == SOCK_STREAM && ! S_ISFIFO (mode))
+    new->read_pipe->flags |= PIPE_SPLITS;
   pipe_add_reader (new->read_pipe);
 
   new->refs = 0;

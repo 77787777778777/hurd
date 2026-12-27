@@ -1162,12 +1162,14 @@ process_has_exited (struct proc *p)
 	 alert_parent_if_pending, which follows the new
 	 p_parent and charges there for the first time.
 	 Already-alerted children were charged to P at death;
-	 alerting them again would charge nt_to a second
-	 time, so only wake REPARENT_TO for them. */
+	 alerting them again would charge REPARENT_TO a second
+	 time.  Send it one SIGCHLD for all of them and wake it,
+	 as it may reap its children only when it gets one.  */
       if (isdead)
 	{
 	  struct proc *cp;
 	  struct proc *end = tp->p_sib;
+	  int inherited = 0;
 
 	  for (cp = p->p_ochild; cp != end; cp = cp->p_sib)
 	    {
@@ -1175,7 +1177,15 @@ process_has_exited (struct proc *p)
 		continue;
 	      if (cp->p_alert_pending)
 		alert_parent_if_pending (cp);
-	      else if (reparent_to->p_waiting)
+	      else
+		inherited = 1;
+	    }
+
+	  if (inherited)
+	    {
+	      send_signal (reparent_to->p_msgport, SIGCHLD, CLD_EXITED,
+			   reparent_to->p_task);
+	      if (reparent_to->p_waiting)
 		{
 		  pthread_cond_broadcast (&reparent_to->p_wakeup);
 		  reparent_to->p_waiting = 0;

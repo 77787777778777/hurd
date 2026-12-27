@@ -125,18 +125,18 @@ void _sock_norefs (struct sock *sock);
 /* Bind SOCK to ADDR.  */
 error_t sock_bind (struct sock *sock, struct addr *addr);
 
+/* Take SOCK's address from it, if it has one.  */
+void sock_unbind (struct sock *sock);
+
 /* Remove a reference from SOCK, possibly freeing it.  */
 static inline void __attribute__ ((unused))
 sock_deref (struct sock *sock)
 {
-  error_t err;
   pthread_mutex_lock (&sock->lock);
 
   sock->refs--;
 
-  if (sock->refs == 0)
-    _sock_norefs (sock);
-  else if (sock->refs == 1 && sock->addr)
+  if (sock->refs == 1 && sock->addr)
     {
       /* Last ref is the address, there won't be any more port for this socket,
          unbind SOCK from its addr, and they will all die.  */
@@ -145,16 +145,16 @@ sock_deref (struct sock *sock)
       sock->refs++;
       pthread_mutex_unlock (&sock->lock);
 
-      /* Unbind */
-      err = sock_bind (sock, NULL);
-      assert_backtrace (!err);
+      sock_unbind (sock);
 
-      /* And release the ref, and thus kill SOCK.  */
+      /* And release the ref.  Someone who has just found SOCK through its
+	 address may still hold one.  */
       pthread_mutex_lock (&sock->lock);
       sock->refs--;
-      assert_backtrace (sock->refs == 0);
-      _sock_norefs (sock);
     }
+
+  if (sock->refs == 0)
+    _sock_norefs (sock);
   else
     pthread_mutex_unlock (&sock->lock);
 }

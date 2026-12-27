@@ -40,38 +40,158 @@ struct msg_sig_post_request
   mach_port_name_inlined_t refport;
 };
 
-/* Send the Mach message indicated by msg_spec.  */
+/* A signal which its receiver could not take at once.  A thread sends it, and
+   waits until there is room.  */
+struct blocked_signal
+{
+  struct blocked_signal *next;
+  /* The same signal was sent to the same receiver again since.  */
+  int again;
+  /* Has a reference of its own for each of its two ports.  */
+  struct msg_sig_post_request request;
+};
+
+static pthread_mutex_t blocked_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct blocked_signal *blocked_signals;	/* Under BLOCKED_LOCK.  */
+
+/* Take BLOCKED, which is in the list, out of it.  BLOCKED_LOCK is held.  */
+static void
+unlink_blocked_signal (struct blocked_signal *blocked)
+{
+  struct blocked_signal **prevp = &blocked_signals;
+
+  while (*prevp != blocked)
+    prevp = &(*prevp)->next;
+  *prevp = blocked->next;
+}
+
+static void
+free_blocked_signal (struct blocked_signal *blocked)
+{
+  mach_port_deallocate (mach_task_self (),
+			blocked->request.head.msgh_remote_port);
+  mach_port_deallocate (mach_task_self (), blocked->request.refport.name);
+  free (blocked);
+}
+
+/* Send the signal ARG, and once more if it was sent again meanwhile.  */
 static void *
 blocking_message_send (void *arg)
 {
-  struct msg_sig_post_request *const req = arg;
+  struct blocked_signal *const blocked = arg;
   error_t err;
+  int again;
 
   pthread_setname_np (pthread_self (), "message_send");
 
-  err = mach_msg (&req->head, MACH_SEND_MSG, sizeof *req, 0,
-		  MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
-
-  switch (err)
+  do
     {
-      /* These are the codes that mean a pseudo-receive modified
-	 the message buffer and we might need to clean up the send rights.
-	 None of them should be possible in our usage.  */
-    case MACH_SEND_TIMED_OUT:
-    case MACH_SEND_INTERRUPTED:
-    case MACH_SEND_INVALID_NOTIFY:
-    case MACH_SEND_NO_NOTIFY:
-    case MACH_SEND_NOTIFY_IN_PROGRESS:
-      assert_perror_backtrace (err);
-      break;
+      struct msg_sig_post_request request;
 
-    default:			/* Other errors are safe to ignore.  */
-      break;
+      pthread_mutex_lock (&blocked_lock);
+      blocked->again = 0;
+      request = blocked->request;
+      pthread_mutex_unlock (&blocked_lock);
+
+      err = mach_msg (&request.head, MACH_SEND_MSG, sizeof request, 0,
+		      MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+
+      switch (err)
+	{
+	  /* These are the codes that mean a pseudo-receive modified
+	     the message buffer and we might need to clean up the send rights.
+	     None of them should be possible in our usage.  */
+	case MACH_SEND_TIMED_OUT:
+	case MACH_SEND_INTERRUPTED:
+	case MACH_SEND_INVALID_NOTIFY:
+	case MACH_SEND_NO_NOTIFY:
+	case MACH_SEND_NOTIFY_IN_PROGRESS:
+	  assert_perror_backtrace (err);
+	  break;
+
+	default:		/* Other errors are safe to ignore.  */
+	  break;
+	}
+
+      pthread_mutex_lock (&blocked_lock);
+      again = ! err && blocked->again;
+      if (! again)
+	unlink_blocked_signal (blocked);
+      pthread_mutex_unlock (&blocked_lock);
     }
+  while (again);
 
-  free (req);
+  free_blocked_signal (blocked);
 
   return 0;
+}
+
+/* MESSAGE could not be sent at once, and mach_msg has given back the rights
+   in it.  Let a thread send it, or the thread which already does that for the
+   same signal and receiver: a signal which is pending does not become pending
+   a second time.  So a receiver which does not run costs us one thread for
+   each signal, however many there are.  */
+static void
+send_signal_later (const struct msg_sig_post_request *message)
+{
+  struct blocked_signal *blocked, *new;
+  pthread_t thread;
+  error_t err;
+
+  new = malloc (sizeof *new);
+  if (! new)
+    {
+      mach_port_deallocate (mach_task_self (), message->head.msgh_remote_port);
+      mach_port_deallocate (mach_task_self (), message->refport.name);
+      return;
+    }
+
+  new->again = 0;
+  new->request = *message;
+  /* The rights are ours now.  Send copies of them.  */
+  new->request.head.msgh_bits
+    = (MACH_MSGH_BITS_COMPLEX
+       | MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND,
+			 MACH_MSG_TYPE_MAKE_SEND_ONCE));
+  new->request.refporttype.msgt_name = MACH_MSG_TYPE_COPY_SEND;
+
+  pthread_mutex_lock (&blocked_lock);
+  for (blocked = blocked_signals; blocked; blocked = blocked->next)
+    if (blocked->request.head.msgh_remote_port
+	== new->request.head.msgh_remote_port
+	&& blocked->request.refport.name == new->request.refport.name
+	&& blocked->request.signal == new->request.signal)
+      break;
+  if (blocked)
+    {
+      blocked->again = 1;
+      blocked->request.sigcode = new->request.sigcode;
+    }
+  else
+    {
+      new->next = blocked_signals;
+      blocked_signals = new;
+    }
+  pthread_mutex_unlock (&blocked_lock);
+
+  if (blocked)
+    {
+      free_blocked_signal (new);
+      return;
+    }
+
+  err = pthread_create (&thread, NULL, blocking_message_send, new);
+  if (! err)
+    pthread_detach (thread);
+  else
+    {
+      errno = err;
+      perror ("pthread_create");
+      pthread_mutex_lock (&blocked_lock);
+      unlink_blocked_signal (new);
+      pthread_mutex_unlock (&blocked_lock);
+      free_blocked_signal (new);
+    }
 }
 
 /* Send signal SIGNO to MSGPORT with REFPORT as reference.  Don't
@@ -145,27 +265,10 @@ send_signal (mach_port_t msgport,
     {
     case MACH_SEND_TIMED_OUT:
       /* The send could not complete immediately, and we do not want to
-	 block.  We'll fork off another thread to do the blocking send.
-	 The message buffer was modified by a pseudo-receive operation, so
-	 we need to copy its modified contents into a malloc'd buffer.  */
-      {
-	struct msg_sig_post_request *copy = malloc (sizeof *copy);
-	if (copy)
-	  {
-	    pthread_t thread;
-	    error_t err;
-	    memcpy (copy, &message, sizeof message);
-	    err = pthread_create (&thread, NULL, blocking_message_send, copy);
-	    if (!err)
-	      pthread_detach (thread);
-	    else
-	      {
-		errno = err;
-		perror ("pthread_create");
-	      }
-	  }
-	break;
-      }
+	 block.  The message buffer was modified by a pseudo-receive
+	 operation.  */
+      send_signal_later (&message);
+      break;
 
       /* These are the other codes that mean a pseudo-receive modified
 	 the message buffer and we might need to clean up the send rights.

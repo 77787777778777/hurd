@@ -154,11 +154,13 @@ waiter_cares (pid_t wait_pid, pid_t mypgrp,
 
    Unlinked records (p_parentset clear) defer instead of
    alerting init: the charge and wakeup then land on the
-   true parent at linkage.  Callers hold global_lock. */
+   true parent at linkage.  That is only while the process
+   lives which created P: once it has died, or when we do not
+   know it, init is the parent.  Callers hold global_lock. */
 void
 alert_parent (struct proc *p)
 {
-  if (!p->p_parentset)
+  if (!p->p_parentset && p->p_creator)
     {
       p->p_alert_pending = 1;
       if (!p->p_exiting)

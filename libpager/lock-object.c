@@ -95,14 +95,22 @@ _pager_lock_object (struct pager *p,
 	}
     }
 
+  /* The stored reference can go as soon as the interlock is released,
+     and another port can get the name: then this would flush pages of
+     another object.  Hold a reference for the call.  */
   control = p->memobjcntl;
-
+  kr = mach_port_mod_refs (mach_task_self (), control,
+			   MACH_PORT_RIGHT_SEND, 1);
   pthread_mutex_unlock (&p->interlock);
-  kr = memory_object_lock_request (control, offset, size,
-				   should_return, should_flush,
-				   lock_value,
-				   sync ? p->port.port_right
-				   : MACH_PORT_NULL);
+  if (! kr)
+    {
+      kr = memory_object_lock_request (control, offset, size,
+				       should_return, should_flush,
+				       lock_value,
+				       sync ? p->port.port_right
+				       : MACH_PORT_NULL);
+      mach_port_deallocate (mach_task_self (), control);
+    }
   pthread_mutex_lock (&p->interlock);
   /* A failed RPC sends no completion; undo our registration.
      Guard on the snapshot control as well as the generations:

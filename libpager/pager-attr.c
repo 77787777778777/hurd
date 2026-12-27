@@ -56,9 +56,7 @@ pager_change_attributes (struct pager *p,
     }
 
   /* Snapshot the control under interlock so a takeover cannot
-     redirect the unlocked RPC below to the successor.  The
-     counted stored ref keeps the name valid for the call; if the
-     kernel object is already dead the RPC simply fails.  */
+     redirect the unlocked RPC below to the successor.  */
   control = p->memobjcntl;
 
   if (wait)
@@ -95,11 +93,20 @@ pager_change_attributes (struct pager *p,
 	}
     }      
 
+  /* The stored reference can go as soon as the interlock is released,
+     and another port can get the name.  Hold one for the call; if the
+     kernel object is dead by then the RPC simply fails.  */
+  kr = mach_port_mod_refs (mach_task_self (), control,
+			   MACH_PORT_RIGHT_SEND, 1);
   pthread_mutex_unlock (&p->interlock);
-  kr = memory_object_change_attributes (control, may_cache,
-					copy_strategy,
-					wait ? p->port.port_right
-					: MACH_PORT_NULL);
+  if (! kr)
+    {
+      kr = memory_object_change_attributes (control, may_cache,
+					    copy_strategy,
+					    wait ? p->port.port_right
+					    : MACH_PORT_NULL);
+      mach_port_deallocate (mach_task_self (), control);
+    }
 
   if (wait)
     {

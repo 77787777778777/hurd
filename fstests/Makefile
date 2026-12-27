@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan # opendisk fdtests
 
 include ../Makeconf
 
@@ -30,6 +30,7 @@ opendisk: opendisk.o
 connq: connq.o
 coredump: coredump.o
 fdtests: fdtests.o
+orphan: orphan.o
 pipeselect: pipeselect.o
 pipesend: pipesend.o
 cancelearly: cancelearly.o ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a

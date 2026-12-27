@@ -568,6 +568,8 @@ S_proc_getpids (struct proc *p,
   *pid = p->p_pid;
   *ppid = p->p_parent->p_pid;
   *orphaned = !p->p_pgrp->pg_orphcnt;
+  /* Every process asks for this when it starts.  See end_unfinished_task.  */
+  p->p_started = 1;
   return 0;
 }
 
@@ -967,6 +969,7 @@ complete_proc (struct proc *p, pid_t pid)
   p->p_loginleader = 0;
   p->p_ochild = 0;
   p->p_parentset = 0;
+  p->p_creator = NULL;
 
   p->p_pgrp = init_proc->p_pgrp;
 
@@ -1076,6 +1079,50 @@ namespace_terminate (struct proc *p, void *cookie)
 
 
 
+/* Return nonzero if a thread of TASK can run.  If we cannot tell, assume
+   that one can.  */
+static int
+task_can_run (task_t task)
+{
+  thread_t *threads;
+  mach_msg_type_number_t nthreads;
+  int can_run = 0;
+
+  if (task_threads (task, &threads, &nthreads))
+    return 1;
+
+  for (mach_msg_type_number_t i = 0; i < nthreads; i++)
+    {
+      struct thread_basic_info info;
+      mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+      if (thread_info (threads[i], THREAD_BASIC_INFO,
+		       (thread_info_t) &info, &count)
+	  || info.suspend_count == 0)
+	can_run = 1;
+      mach_port_deallocate (mach_task_self (), threads[i]);
+    }
+  munmap (threads, nthreads * sizeof *threads);
+  return can_run;
+}
+
+/* Used with prociterate when the process CREATOR has died.  If P is a task
+   which it was still setting up, as fork does, nobody will ever finish or
+   start it.  Such a task would stay for good, with the memory and the ports
+   it has got, so end it.  A task in which a thread can run has been started
+   on purpose; leave it alone.  So has one which has started before: it may
+   have no thread that can run while it calls exec.  */
+static void
+end_unfinished_task (struct proc *p, void *creator)
+{
+  if (p->p_creator != creator)
+    return;
+
+  p->p_creator = NULL;
+  if (! p->p_started && ! task_can_run (p->p_task))
+    task_terminate (p->p_task);
+}
+
 /* The task associated with process P has died.  Drop most state,
    and then record us as dead.  Our parent will eventually complete the
    deallocation. */
@@ -1097,6 +1144,18 @@ process_has_exited (struct proc *p)
   p->p_msgport = MACH_PORT_NULL;
 
   prociterate ((void (*) (struct proc *, void *))check_message_dying, p);
+  prociterate (end_unfinished_task, p);
+
+  /* That leaves out the tasks which have died already.  If P has not made one
+     of them its child, nobody will do it now, so tell init, which has it.
+     When init has died, its list has no end any more, see below.  */
+  for (struct proc *cp = init_proc->p_dead ? NULL : init_proc->p_ochild;
+       cp; cp = cp->p_sib)
+    if (cp->p_dead && cp->p_alert_pending && cp->p_creator == p)
+      {
+	cp->p_creator = NULL;
+	alert_parent_if_pending (cp);
+      }
 
   /* Nuke external send rights and the (possible) associated reference.  */
   ports_destroy_right (p);
@@ -1555,6 +1614,17 @@ log_relay_drop (error_t err, const char *what)
 	   what, *count);
 }
 
+/* Return nonzero if TASK, a right of ours, was a task which has ended.  */
+static int
+task_has_ended (task_t task)
+{
+  mach_port_type_t type;
+
+  return (task == MACH_PORT_DEAD
+	  || (mach_port_type (mach_task_self (), task, &type) == 0
+	      && (type & MACH_PORT_TYPE_DEAD_NAME)));
+}
+
 /* Handle new task notifications from the kernel.  */
 kern_return_t
 S_mach_notify_new_task (struct port_info *notify,
@@ -1573,7 +1643,17 @@ S_mach_notify_new_task (struct port_info *notify,
 
   parentp = task_find_nocreate (parent);
   if (! parentp)
-    return ESRCH;
+    {
+      /* If the creator has ended before we heard of the task, nobody will
+	 finish it.  See end_unfinished_task.  */
+      if (task_has_ended (parent))
+	{
+	  childp = task_find_nocreate (task);
+	  if (! (childp && childp->p_started) && ! task_can_run (task))
+	    task_terminate (task);
+	}
+      return ESRCH;
+    }
 
   error_t err;
   int needs_task_dealloc = 0;
@@ -1695,6 +1775,11 @@ S_mach_notify_new_task (struct port_info *notify,
 	}
       return err;
     }
+
+  /* The tasks of a task namespace have a proc server of their own, which
+     sees to this.  */
+  if (! MACH_PORT_VALID (parentp->p_task_namespace))
+    childp->p_creator = parentp;
 
   mach_port_deallocate (mach_task_self (), task);
   mach_port_deallocate (mach_task_self (), parent);

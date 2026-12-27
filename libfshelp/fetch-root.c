@@ -49,8 +49,10 @@ fetch_root_inner (struct transbox *box, void *cookie,
 
  start_over:
 
-  /* Consume any pending Hurd cancel; STARTING is clear here.  */
-  hurd_check_cancel ();
+  /* The caller may have been cancelled on the way here.  STARTING is clear,
+     so it can be told at once.  */
+  if (hurd_check_cancel ())
+    return EINTR;
 
   if (box->active != MACH_PORT_NULL)
     assert_backtrace ((box->flags & TRANSBOX_STARTING) == 0);
@@ -116,14 +118,7 @@ fetch_root_inner (struct transbox *box, void *cookie,
       box->flags |= TRANSBOX_STARTING;
       pthread_mutex_unlock (box->lock);
 
-    start_translator:
-
       err = (*callback1) (box->cookie, cookie, &uid, &gid, &argz, &argz_len);
-      if (err == EINTR)
-	/* EINTR clears ss->cancel, so retrying cannot livelock;
-	   STARTING is ours, so finish the handshake instead of
-	   stranding it.  */
-	goto start_translator;
       if (err)
 	goto return_error_unlocked;
 
@@ -137,11 +132,12 @@ fetch_root_inner (struct transbox *box, void *cookie,
 	  err = auth_makeauth (ourauth, 0, MACH_MSG_TYPE_COPY_SEND, 0,
 			       uidarray, 1, uidarray, 2,
 			       gidarray, 1, gidarray, 2, &newauth);
-	  if (err == EINTR)
-	    /* As for callback1 above.  */
-	    goto start_translator;
 	  if (err)
-	    goto return_error_unlocked;
+	    {
+	      mach_port_deallocate (mach_task_self (), ourauth);
+	      free (argz);
+	      goto return_error_unlocked;
+	    }
 	}
 
       memset (ports, 0, INIT_PORT_MAX * sizeof (mach_port_t));
@@ -247,10 +243,10 @@ fshelp_fetch_root (struct transbox *box, void *cookie,
   /* The STARTING owner must clear STARTING and broadcast before
      returning, or every later lookup hangs.  POSIX cancellation
      is disabled for the call (deferred to the restore below);
-     libports' hurd_thread_cancel has no disable switch and is
-     handled inside: consumed at start_over, pre-exec EINTR
-     retries, startup EINTR fails via the relock path.  Lock is
-     held on entry and return, may drop during the call.  */
+     libports' hurd_thread_cancel has no disable switch and makes
+     the call fail with EINTR, which clears STARTING like any
+     other error.  Lock is held on entry and return, may drop
+     during the call.  */
   if (pthread_setcancelstate (PTHREAD_CANCEL_DISABLE, &oldstate) == 0)
     {
       err = fetch_root_inner (box, cookie, dotdot, user, flags,

@@ -61,6 +61,10 @@ struct proc
      notification port registered by proc_make_task_namespace.  */
   mach_port_t p_task_namespace;	/* send right */
 
+  /* The process which has created our task, as far as we know, until that
+     process ends.  */
+  struct proc *p_creator;
+
   /* Communication */
   mach_port_t p_msgport;	/* send right */
 
@@ -96,6 +100,7 @@ struct proc
   unsigned int p_dead:1;	/* process is dead */
   unsigned int p_important:1;	/* has called proc_mark_important */
   unsigned int p_continued:1;	/* has called proc_mark_cont */
+  unsigned int p_started:1;	/* has called proc_getpids */
 };
 
 typedef struct proc *pstruct_t;

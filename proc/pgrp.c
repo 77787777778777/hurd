@@ -341,7 +341,9 @@ S_proc_getpgrppids (struct proc *callerp,
   pid_t *pp = *pids;
   unsigned int npids = *npidsp, count;
 
-  /* No need to check CALLERP; we don't use it. */
+  /* CALLERP is used only when PGID is 0.  */
+  if (pgid == 0 && !callerp)
+    return EOPNOTSUPP;
 
   p = pid_find (pgid);
   if (namespace_is_subprocess (p))

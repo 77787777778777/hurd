@@ -235,15 +235,18 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
 	    }
 	  else
 	    {
-	      /* Do not cancel at entry based on cancel_threshold.
-		 Sequence numbers come from this port's own delivery
-		 counter, so any request queued before an interrupt
-		 compares below the threshold -- including live ones
-		 from clients that never interrupted.  Cancelling
-		 those handlers before they run hangs their clients;
-		 dead clients are still covered by the notification
-		 machinery, and interrupt_operation still records via
-		 _ports_record_interruption. */
+	      mach_port_seqno_t cancel_threshold =
+		__atomic_load_n (&pi->cancel_threshold, __ATOMIC_SEQ_CST);
+
+	      /* The interrupt_operation for this request may have been served
+		 by another thread before the request was recorded above, and
+		 the client sends only one.  The request may also be that of
+		 another client who uses the same port.  That client sees that
+		 the interruption is not its own and repeats the call, as it
+		 does when its request was already being served.  */
+	      if (inp->msgh_seqno < cancel_threshold)
+		hurd_thread_cancel (link.thread);
+
 	      /* Serve with cancellation disabled: handlers hold
 		 locks across waits, so exiting inside strands
 		 them.  hurd_thread_cancel still aborts an

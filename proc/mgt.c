@@ -590,6 +590,8 @@ S_proc_get_arg_locations (struct proc *p,
 			  vm_address_t *argv,
 			  vm_address_t *envp)
 {
+  if (!p)
+    return EOPNOTSUPP;
   *argv = p->p_argv;
   *envp = p->p_envp;
   return 0;
@@ -609,6 +611,8 @@ S_proc_set_entry (struct proc *p, vm_address_t entry)
 kern_return_t
 S_proc_get_entry (struct proc *p, vm_address_t *entry)
 {
+  if (!p)
+    return EOPNOTSUPP;
   *entry = p->p_entry;
   return 0;
 }

@@ -428,6 +428,9 @@ pending_blocks_add (struct pending_blocks *pb, block_t block)
 /* Bulk write across [offset, offset + length).  We coalesce strictly
    consecutive blocks into a single device write.  The run ends on the
    first non-consecutive block or when we hit the configured cap.
+   Nothing is kept from one run to the next but the progress, as the lock
+   is released between them: the file can be cut off then, and its blocks
+   can belong to another file.
    We report partial progress via *written (page-aligned).  */
 static error_t
 file_pager_write_pages (struct node *node,
@@ -440,10 +443,6 @@ file_pager_write_pages (struct node *node,
   vm_size_t done = 0;		/* bytes successfully issued to the store */
   pthread_rwlock_t *lock = &diskfs_node_disknode (node)->alloc_lock;
   const unsigned max_blocks = EXT2_BULK_MAX_BLOCKS;
-
-  /* Persisted lookahead block across runs: if non-zero, it is the first
-     block of the next coalesced run and we won't re-find it.  */
-  block_t blk_peek = 0;
 
   if (written)
     *written = 0;
@@ -479,33 +478,22 @@ file_pager_write_pages (struct node *node,
 
       while (blocks_built < max_blocks && built < left)
 	{
-	  /* Use peeked block if we have one; otherwise look it up.  */
-	  if (blk_peek)
+	  error_t ferr =
+	    find_block (node, offset + done + built, &blk, &lock);
+	  if (ferr)
 	    {
-	      blk = blk_peek;
-	    }
-	  else
-	    {
-	      error_t ferr =
-		find_block (node, offset + done + built, &blk, &lock);
-	      if (ferr)
-		{
-		  err = ferr;
-		  break;
-		}
+	      err = ferr;
+	      break;
 	    }
 
 	  assert_backtrace (blk);
 
 	  if (prev != 0 && blk != prev + 1)
-	    {
-	      /* Non-consecutive: keep BLK for the next outer run.  */
-	      blk_peek = blk;
-	      break;
-	    }
+	    /* Non-consecutive: the next outer run begins here.  */
+	    break;
 
-	  /* Extend the run by one block.  We are consuming BLK now.  */
-	  error_t ferr = pending_blocks_add (&pb, blk);
+	  /* Extend the run by one block.  */
+	  ferr = pending_blocks_add (&pb, blk);
 	  if (ferr)
 	    {
 	      err = ferr;
@@ -516,9 +504,6 @@ file_pager_write_pages (struct node *node,
 	  prev = blk;
 	  built += block_size;
 	  blocks_built++;
-
-	  /* We consumed the peeked block; clear it so we fetch the next.  */
-	  blk_peek = 0;
 	}
 
       /* Flush exactly one coalesced run; even if the loop broke early,
@@ -545,10 +530,6 @@ file_pager_write_pages (struct node *node,
       if (err)
 	break;
     }
-
-  /* We must not be "holding" a peeked block on return unless we stopped
-     due to an error. */
-  assert_backtrace (blk_peek == 0 || err);
 
   if (written)
     {

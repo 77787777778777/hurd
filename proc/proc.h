@@ -161,6 +161,11 @@ extern struct proc *kernel_proc;
 
 extern pthread_mutex_t global_lock;
 
+/* Make the send right for a reply now, while GLOBAL_LOCK is held.  See
+   main.c.  */
+mach_msg_type_name_t own_send_right (mach_port_t *port,
+				     mach_msg_type_name_t type);
+
 extern int startup_fallback;	/* (ab)use /hurd/startup's message port */
 
 /* Forward declarations */

@@ -234,7 +234,7 @@ routine proc_mod_stopchild (
 routine proc_pid2task (
 	process: process_t;
 	pid: pid_t;
-	out task: task_t);
+	out task: mach_port_send_t);
 
 routine proc_task2pid (
 	process: process_t;
@@ -249,7 +249,7 @@ routine proc_task2proc (
 
 routine proc_proc2task (
 	process: process_t;
-	out task: task_t);
+	out task: mach_port_send_t);
 
 routine proc_pid2proc (
 	process: process_t;

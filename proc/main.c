@@ -58,6 +58,25 @@ struct proc *kernel_proc;
 
 pthread_mutex_t global_lock;
 
+/* PORT goes into a reply as TYPE, which is MACH_MSG_TYPE_MAKE_SEND or
+   MACH_MSG_TYPE_COPY_SEND.  The reply is sent when GLOBAL_LOCK is no longer
+   held.  Another thread can release PORT by then, and the name can already
+   belong to something else.  So make the send right now, and return the type
+   with which the reply moves it.  It is also what is released when the reply
+   cannot be sent.  */
+mach_msg_type_name_t
+own_send_right (mach_port_t *port, mach_msg_type_name_t type)
+{
+  if (MACH_PORT_VALID (*port)
+      && (type == MACH_MSG_TYPE_MAKE_SEND
+	  ? mach_port_insert_right (mach_task_self (), *port, *port, type)
+	  : mach_port_mod_refs (mach_task_self (), *port,
+				MACH_PORT_RIGHT_SEND, 1)))
+    /* It has died, and only its name is left.  */
+    *port = MACH_PORT_DEAD;
+  return MACH_MSG_TYPE_MOVE_SEND;
+}
+
 int
 message_demuxer (mach_msg_header_t *inp,
 		 mach_msg_header_t *outp)

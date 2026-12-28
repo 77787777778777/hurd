@@ -22,6 +22,7 @@
 #include <assert-backtrace.h>
 #include <pthread.h>
 #include "ports.h"
+#include "port-head.h"
 
 /*
  * A threadpool has a color indicating which threads belong to the old
@@ -84,7 +85,25 @@ struct pi_list
 {
   struct pi_list *next;
   struct port_info *pi;
+  int free_only;		/* PI has been deallocated but for its memory.  */
 };
+
+/* Drop the reference which was deferred for PI, or free its memory: no thread
+   of the pool can hold a message for PI from before the deferral.  */
+static void
+drop (struct port_info *pi, int free_only)
+{
+  if (free_only)
+    free (_ports_head (pi));
+  else
+    {
+      /* The receive right was gone before the wait, so the memory need not
+	 wait a second time.  */
+      __atomic_store_n (&_ports_head (pi)->uncounted, PORTS_UNNAMED,
+			__ATOMIC_RELEASE);
+      ports_port_deref (pi);
+    }
+}
 
 /* Called by a thread that enters its quiescent period.  */
 void
@@ -114,8 +133,7 @@ _ports_thread_quiescent (struct ports_threadpool *pool,
     {
       struct pi_list *old = p;
       p = p->next;
-
-      ports_port_deref (old->pi);
+      drop (old->pi, old->free_only);
       free (old);
     }
 }
@@ -140,18 +158,29 @@ _ports_thread_offline (struct ports_threadpool *pool,
   pthread_spin_unlock (&pool->lock);
 }
 
-/* Schedule an object for deallocation.  */
-void
-_ports_port_deref_deferred (struct port_info *pi)
+static void
+defer (struct port_info *pi, int free_only)
 {
   struct ports_threadpool *pool = &pi->bucket->threadpool;
 
   struct pi_list *pl = malloc (sizeof *pl);
   if (pl == NULL)
+    /* PI is never freed.  Memory which is dead already could carry the list
+       node in its own head, at the price of a bigger head for every port.  */
     return;
   pl->pi = pi;
+  pl->free_only = free_only;
 
   pthread_spin_lock (&pool->lock);
+  if (pool->young_threads == 0 && pool->old_threads == 0)
+    {
+      /* No thread of the pool can hold a message, and none would ever drop
+	 what is left here.  */
+      pthread_spin_unlock (&pool->lock);
+      free (pl);
+      drop (pi, free_only);
+      return;
+    }
   pl->next = pool->young_objects;
   pool->young_objects = pl;
   if (pool->old_threads == 0)
@@ -160,4 +189,17 @@ _ports_port_deref_deferred (struct port_info *pi)
       flip_generations (pool);
     }
   pthread_spin_unlock (&pool->lock);
+}
+
+/* Schedule an object for deallocation.  */
+void
+_ports_port_deref_deferred (struct port_info *pi)
+{
+  defer (pi, 0);
+}
+
+void
+_ports_port_free_deferred (struct port_info *pi)
+{
+  defer (pi, 1);
 }

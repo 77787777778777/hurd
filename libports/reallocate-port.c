@@ -19,6 +19,7 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 #include "ports.h"
+#include "port-head.h"
 #include <hurd/ihash.h>
 #include <assert-backtrace.h>
 
@@ -30,6 +31,7 @@ ports_reallocate_port (void *portstruct)
   int dropref = 0;
 
   pthread_mutex_lock (&_ports_lock);
+  _ports_stop_counting (pi);
   assert_backtrace (pi->port_right);
 
   err = mach_port_mod_refs (mach_task_self (), pi->port_right, 

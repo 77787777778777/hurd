@@ -20,6 +20,7 @@
 
 
 #include "ports.h"
+#include "port-head.h"
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
 
@@ -36,6 +37,8 @@ ports_transfer_right (void *tostruct,
   error_t err;
 
   pthread_mutex_lock (&_ports_lock);
+  _ports_stop_counting (frompi);
+  _ports_stop_counting (topi);
 
   /* Fetch the port in FROMPI and clear its use */
   port = frompi->port_right;

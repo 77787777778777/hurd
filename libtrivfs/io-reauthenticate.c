@@ -52,8 +52,6 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
   assert_backtrace (newright != MACH_PORT_NULL);
 
   err = iohelp_reauth (&newcred->user, auth, rendport, newright, 1);
-  if (!err)
-    mach_port_deallocate (mach_task_self (), rendport);
   mach_port_deallocate (mach_task_self (), auth);
   if (err)
     return err;
@@ -89,6 +87,10 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
 			 cred->po->cntl->protid_bucket->portset);
 
   ports_port_deref (newcred);
+
+  /* The message loop releases the rights of a request which failed.  */
+  if (!err)
+    mach_port_deallocate (mach_task_self (), rendport);
 
   return err;
 }

@@ -21,6 +21,7 @@
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
 #include "ports.h"
+#include "port-head.h"
 
 /* Create and return in RESULT a new port in CLASS and BUCKET; SIZE
    bytes will be allocated to hold the port structure and whatever
@@ -44,7 +45,10 @@ _ports_create_port_internal (struct port_class *class,
   if (size < sizeof (struct port_info))
     size = sizeof (struct port_info);
 
-  pi = malloc (size);
+  struct port_head *head = malloc (sizeof *head + size);
+  pi = head ? (struct port_info *) (head + 1) : NULL;
+  if (head)
+    *head = (struct port_head) { 0 };
   if (! pi)
     {
       err = mach_port_mod_refs (mach_task_self (), port,
@@ -125,7 +129,7 @@ _ports_create_port_internal (struct port_class *class,
   e = mach_port_mod_refs (mach_task_self (), port,
 			  MACH_PORT_RIGHT_RECEIVE, -1);
   assert_perror_backtrace (e);
-  free (pi);
+  free (head);
 
   return err;
 }

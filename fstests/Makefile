@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c replyright.c blockedsig.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill replyright blockedsig # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c replyright.c blockedsig.c nodeerr.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill replyright blockedsig nodeerr # opendisk fdtests
 
 include ../Makeconf
 
@@ -38,3 +38,4 @@ pipesend: pipesend.o
 cancelearly: cancelearly.o ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 procport: procport.o
 replyright: replyright.o
+nodeerr: nodeerr.o ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a

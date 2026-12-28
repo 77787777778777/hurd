@@ -1,0 +1,322 @@
+/* Test a trivfs translator whose underlying node refuses io_restrict_auth.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License as
+   published by the Free Software Foundation; either version 2, or (at
+   your option) any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with the GNU Hurd.  If not, see <https://www.gnu.org/licenses/>.  */
+
+/* The test starts a translator, /hurd/null or the command which it is given,
+   and is its underlying node itself.  It can then make the translator's call
+   of io_restrict_auth fail.  The translator must pass the error on, and hold
+   the same rights afterwards.
+
+   With -s the translator is a socket server, /hurd/pflocal say, and the
+   failure is that of an authentication whose rendezvous port dies.  */
+
+#include <errno.h>
+#include <error.h>
+#include <fcntl.h>
+#include <hurd.h>
+#include <hurd/auth.h>
+#include <hurd/fshelp.h>
+#include <hurd/fsys.h>
+#include <hurd/io.h>
+#include <hurd/socket.h>
+#include <mach.h>
+#include <mach/mig_errors.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* The message ids of the calls which a node gets here.  */
+#define ID_FILE_CHECK_ACCESS 20009
+#define ID_IO_RESTRICT_AUTH 21015
+#define ID_IO_DUPLICATE 21016
+
+/* A name in the translator's space which it does not use itself.  Every call
+   takes the next one: the kernel gives a name which was released to the next
+   right that the translator gets.  */
+static mach_port_name_t spare = 0x7a000;
+
+static mach_port_t node;	/* The underlying node.  */
+static task_t server;		/* The translator.  */
+static int refuse;		/* The answer to io_restrict_auth.  */
+static int refused;
+static int failed;
+
+struct reply
+{
+  mach_msg_header_t head;
+  mach_msg_type_t code_type;
+  kern_return_t code;
+  char pad[4];
+  mach_msg_type_t type;
+  union
+  {
+    mach_port_name_inlined_t port;
+    struct
+    {
+      int value;
+      char pad[4];
+    } number;
+  } u;
+};
+
+static void *
+serve (void *arg)
+{
+  for (;;)
+    {
+      union
+      {
+	mach_msg_header_t head;
+	char room[4096];
+      } in;
+      struct reply out;
+      mach_msg_size_t size = sizeof (mig_reply_header_t);
+      error_t err;
+
+      err = mach_msg (&in.head, MACH_RCV_MSG, 0, sizeof in, node,
+		      MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+      if (err)
+	error (2, err, "receive");
+      if (! MACH_PORT_VALID (in.head.msgh_remote_port))
+	continue;
+
+      memset (&out, 0, sizeof out);
+      out.head.msgh_bits
+	= MACH_MSGH_BITS (MACH_MSGH_BITS_REMOTE (in.head.msgh_bits), 0);
+      out.head.msgh_remote_port = in.head.msgh_remote_port;
+      out.head.msgh_id = in.head.msgh_id + 100;
+      out.code_type.msgt_name = MACH_MSG_TYPE_INTEGER_32;
+      out.code_type.msgt_size = 32;
+      out.code_type.msgt_number = 1;
+      out.code_type.msgt_inline = 1;
+      out.type = out.code_type;
+
+      switch (in.head.msgh_id)
+	{
+	case ID_IO_RESTRICT_AUTH:
+	  if (refuse)
+	    {
+	      out.code = refuse;
+	      __atomic_add_fetch (&refused, 1, __ATOMIC_SEQ_CST);
+	      break;
+	    }
+	  /* Fall through.  */
+	case ID_IO_DUPLICATE:
+	  out.head.msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+	  out.type.msgt_name = MACH_MSG_TYPE_MAKE_SEND;
+	  out.type.msgt_size = 64;
+	  out.u.port.name = node;
+	  size = sizeof out;
+	  break;
+	case ID_FILE_CHECK_ACCESS:
+	  out.u.number.value = O_READ | O_WRITE | O_EXEC;
+	  size = sizeof out;
+	  break;
+	default:
+	  out.code = EOPNOTSUPP;
+	}
+
+      mach_msg (&out.head, MACH_SEND_MSG, size, 0, MACH_PORT_NULL,
+		MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    }
+  return NULL;
+}
+
+static error_t
+underlying (int flags, file_t *file, mach_msg_type_name_t *type, task_t task,
+	    void *cookie)
+{
+  server = task;
+  mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, 1);
+  *file = node;
+  *type = MACH_MSG_TYPE_MAKE_SEND;
+  return 0;
+}
+
+static void
+check (error_t err, const char *what)
+{
+  if (err)
+    error (2, err, "%s", what);
+}
+
+static void
+result (const char *name, int ok)
+{
+  printf ("%s: %s\n", ok ? "pass" : "FAIL", name);
+  failed |= ! ok;
+}
+
+/* See that the translator holds one right of TYPE under the name SPARE: the
+   one which the test gave it.  It has the right of the request as well until
+   the request has ended, and one which it releases twice goes in two steps.
+   So wait until there is only one, and see that it stays.  */
+static int
+one_right (mach_port_right_t type)
+{
+  mach_port_urefs_t refs = 0;
+  error_t err = 0;
+  int i, same = 0;
+
+  for (i = 0; i < 300 && same < 20; i++)
+    {
+      usleep (100 * 1000);
+      refs = 0;
+      err = mach_port_get_refs (server, spare, type, &refs);
+      if (err || refs == 0)
+	break;
+      same = refs == 1 ? same + 1 : 0;
+    }
+  if (same < 20)
+    printf ("%u rights for the rendezvous port, %s\n", refs,
+	    err ? strerror (err) : "1 expected");
+  return same == 20;
+}
+
+/* Reauthenticate ROOT, and see that the translator has afterwards as many
+   rights for the rendezvous port as before.  It is given one of its own
+   before, so that the name stays when it releases one right too many.  */
+static void
+reauthenticate (mach_port_t root, const char *name)
+{
+  mach_port_t rend = mach_reply_port (), new = MACH_PORT_NULL;
+  int before = __atomic_load_n (&refused, __ATOMIC_SEQ_CST), i;
+  error_t err;
+
+  check (mach_port_insert_right (mach_task_self (), rend, rend,
+				 MACH_MSG_TYPE_MAKE_SEND), "insert_right");
+  check (mach_port_insert_right (server, ++spare, rend,
+				 MACH_MSG_TYPE_COPY_SEND), "insert in server");
+  check (io_reauthenticate (root, rend, MACH_MSG_TYPE_COPY_SEND),
+	 "io_reauthenticate");
+  err = auth_user_authenticate (getauth (), rend, MACH_MSG_TYPE_COPY_SEND,
+				&new);
+  check (err, "auth_user_authenticate");
+  if (refuse)
+    for (i = 0; i < 500; i++)
+      {
+	if (__atomic_load_n (&refused, __ATOMIC_SEQ_CST) != before)
+	  break;
+	usleep (10 * 1000);
+      }
+  result (name, one_right (MACH_PORT_RIGHT_SEND));
+  if (MACH_PORT_VALID (new))
+    mach_port_deallocate (mach_task_self (), new);
+  mach_port_deallocate (server, spare);
+  mach_port_destroy (mach_task_self (), rend);
+}
+
+/* Start io_reauthenticate on a socket of the translator, which ROOT is, and
+   end the rendezvous port before anybody authenticates on it.  The call
+   fails then, and the translator must release the port once.  */
+static void
+reauthenticate_dead (mach_port_t root)
+{
+  mach_port_t sock, rend = mach_reply_port ();
+
+  check (socket_create (root, SOCK_STREAM, 0, &sock), "socket_create");
+  check (mach_port_insert_right (mach_task_self (), rend, rend,
+				 MACH_MSG_TYPE_MAKE_SEND), "insert_right");
+  check (mach_port_insert_right (server, ++spare, rend,
+				 MACH_MSG_TYPE_COPY_SEND), "insert in server");
+  check (io_reauthenticate (sock, rend, MACH_MSG_TYPE_COPY_SEND),
+	 "io_reauthenticate");
+  sleep (1);			/* The server waits for the auth server now.  */
+  mach_port_mod_refs (mach_task_self (), rend, MACH_PORT_RIGHT_RECEIVE, -1);
+  result ("io_reauthenticate on a port which dies keeps the rights",
+	  one_right (MACH_PORT_RIGHT_DEAD_NAME));
+  mach_port_deallocate (mach_task_self (), sock);
+}
+
+int
+main (int argc, char **argv)
+{
+  static char null[] = "/hurd/null";
+  char argz[4096], name[1024];
+  size_t len = 0;
+  uid_t id = 0;
+  mach_port_t dotdot = mach_reply_port ();
+  fsys_t control;
+  file_t root, file;
+  retry_type retry;
+  pthread_t thread;
+  error_t err;
+  int i, sockets;
+
+  setvbuf (stdout, NULL, _IOLBF, 0);
+  alarm (120);
+
+  check (mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
+			     &node), "mach_port_allocate");
+  check (mach_port_insert_right (mach_task_self (), dotdot, dotdot,
+				 MACH_MSG_TYPE_MAKE_SEND), "insert_right");
+  errno = pthread_create (&thread, NULL, serve, NULL);
+  if (errno)
+    error (2, errno, "pthread_create");
+
+  sockets = argc > 1 && ! strcmp (argv[1], "-s");
+  argc -= sockets, argv += sockets;
+  if (argc < 2)
+    {
+      strcpy (argz, null);
+      len = sizeof null;
+    }
+  else
+    for (i = 1; i < argc; len += strlen (argv[i]) + 1, i++)
+      {
+	if (len + strlen (argv[i]) + 1 > sizeof argz)
+	  error (2, E2BIG, "command");
+	strcpy (argz + len, argv[i]);
+      }
+
+  check (fshelp_start_translator (underlying, NULL, argz, argz, len,
+				  60 * 1000, &control), "start the translator");
+  /* A socket server cannot be opened for writing.  */
+  check (fsys_getroot (control, dotdot, MACH_MSG_TYPE_COPY_SEND, &id, 1,
+		       &id, 1, sockets ? 0 : O_READ | O_WRITE, &retry, name, &root),
+	 "fsys_getroot");
+
+  if (sockets)
+    {
+      reauthenticate_dead (root);
+      fsys_goaway (control, FSYS_GOAWAY_FORCE);
+      return failed;
+    }
+
+  err = io_restrict_auth (root, &file, &id, 1, &id, 1);
+  result ("io_restrict_auth", ! err);
+  if (! err)
+    mach_port_deallocate (mach_task_self (), file);
+
+  reauthenticate (root, "io_reauthenticate");
+
+  refuse = EIO;
+  file = MACH_PORT_NULL;
+  err = io_restrict_auth (root, &file, &id, 1, &id, 1);
+  if (err != EIO)
+    printf ("the call gave %s, port %#x\n",
+	    err ? strerror (err) : "success", (unsigned) file);
+  result ("io_restrict_auth passes on the node's error", err == EIO);
+
+  reauthenticate (root, "io_reauthenticate which fails keeps the rights");
+
+  fsys_goaway (control, FSYS_GOAWAY_FORCE);
+  return failed;
+}

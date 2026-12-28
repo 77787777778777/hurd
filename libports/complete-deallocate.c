@@ -19,12 +19,15 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 #include "ports.h"
+#include "port-head.h"
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
 
 void
 _ports_complete_deallocate (struct port_info *pi)
 {
+  int at_once = 0;
+
   assert_backtrace ((pi->flags & PORT_HAS_SENDRIGHTS) == 0);
 
   if (MACH_PORT_VALID (pi->port_right))
@@ -87,6 +90,31 @@ _ports_complete_deallocate (struct port_info *pi)
       pi->class->count--;
       pthread_mutex_unlock (&_ports_lock);
 
+      /* A thread may have received a message and not yet looked at its
+	 payload, which is PI.  It cannot if nobody can send another message,
+	 none is queued, and a reference has been taken for every message
+	 which the kernel has handed out.  The kernel reports the three
+	 numbers in one piece, so a message which is being received is either
+	 still a right or already counted.  */
+      mach_port_status_t status;
+      struct port_head *head = _ports_head (pi);
+      if (! __atomic_load_n (&head->uncounted, __ATOMIC_ACQUIRE)
+	  && ! mach_port_get_receive_status (mach_task_self (), port_right,
+					     &status))
+	at_once = (! status.mps_srights
+		   && status.mps_sorights == 0
+		   && status.mps_msgcount == 0
+		   && status.mps_seqno == __atomic_load_n (&head->looked_up,
+							   __ATOMIC_ACQUIRE));
+      if (at_once)
+	{
+	  /* A thread can have taken its reference since the references
+	     were looked at above, and counted its message since then.  It
+	     took the reference first, so it can be seen now.  */
+	  refcounts_references (&pi->refcounts, &result);
+	  at_once = result.hard == 0 && result.weak == 0;
+	}
+
       /* The RPC stays outside _ports_lock: holding it across a
          msg_send can deadlock the server.  */
       err = mach_port_mod_refs (mach_task_self (), port_right,
@@ -99,6 +127,8 @@ _ports_complete_deallocate (struct port_info *pi)
          destroy_right destroyed it), so there is nothing in the hash
          tables and no mod_refs to do; only the accounting and the
          teardown below remain.  */
+      at_once = (__atomic_load_n (&_ports_head (pi)->uncounted,
+				  __ATOMIC_ACQUIRE) == PORTS_UNNAMED);
       pthread_mutex_lock (&_ports_lock);
       pi->bucket->count--;
       pi->class->count--;
@@ -110,5 +140,8 @@ _ports_complete_deallocate (struct port_info *pi)
   
   assert_backtrace (pi->current_rpcs == NULL);
 
-  free (pi);
+  if (at_once)
+    free (_ports_head (pi));
+  else
+    _ports_port_free_deferred (pi);
 }

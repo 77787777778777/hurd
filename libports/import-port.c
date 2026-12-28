@@ -21,6 +21,7 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 #include "ports.h"
+#include "port-head.h"
 #include <assert-backtrace.h>
 #include <hurd/ihash.h>
 #include <mach/notify.h>
@@ -43,9 +44,12 @@ ports_import_port (struct port_class *class, struct port_bucket *bucket,
   if (size < sizeof (struct port_info))
     size = sizeof (struct port_info);
   
-  pi = malloc (size);
-  if (! pi)
+  struct port_head *head = malloc (sizeof *head + size);
+  if (! head)
     return ENOMEM;
+  /* Messages may have been taken from this right before.  */
+  *head = (struct port_head) { .uncounted = 1 };
+  pi = (struct port_info *) (head + 1);
   
   pi->class = class;
   /* The hash tables hold a weak reference to the port.  */
@@ -120,7 +124,7 @@ ports_import_port (struct port_class *class, struct port_bucket *bucket,
   err = EINTR;
  lose:
   pthread_mutex_unlock (&_ports_lock);
-  free (pi);
+  free (head);
 
   return err;
 }

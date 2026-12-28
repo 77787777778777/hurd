@@ -39,6 +39,7 @@ SRCS = create-bucket.c create-class.c destroy-bucket.c \
  interrupted.c extern-inline.c port-deref-deferred.c request-notification.c \
  cancel-batch.c
 
+LCLHDRS = port-head.h
 installhdrs = ports.h port-deref-deferred.h
 
 HURDLIBS= ihash shouldbeinlibc

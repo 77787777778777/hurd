@@ -505,7 +505,9 @@ S_io_reauthenticate (struct sock_user *user, mach_port_t rendezvous)
 				&uids, &num_uids, &aux_uids, &num_aux_uids,
 				&gids, &num_gids, &aux_gids, &num_aux_gids);
   while (err == EINTR);
-  mach_port_deallocate (mach_task_self (), rendezvous);
+  if (!err)
+    /* The message loop releases the rights of a request which failed.  */
+    mach_port_deallocate (mach_task_self (), rendezvous);
   mach_port_deallocate (mach_task_self (), auth_server);
   mach_port_deallocate (mach_task_self (), new_user_port);
 

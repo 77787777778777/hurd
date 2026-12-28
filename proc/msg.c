@@ -206,8 +206,8 @@ S_proc_getmsgport (struct proc *callerp,
   if (check_msgport_death (p))
     goto restart;
 
-  *msgport_type = MACH_MSG_TYPE_COPY_SEND;
   *msgport = p->p_msgport;
+  *msgport_type = own_send_right (msgport, MACH_MSG_TYPE_COPY_SEND);
 
   return 0;
 }

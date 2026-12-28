@@ -74,7 +74,7 @@ check_owner (struct proc *proc1, struct proc *proc2)
 kern_return_t
 S_proc_pid2task (struct proc *callerp,
 	         pid_t pid,
-	         task_t *t)
+	         task_t *t, mach_msg_type_name_t *t_type)
 {
   struct proc *p;
 
@@ -88,6 +88,7 @@ S_proc_pid2task (struct proc *callerp,
   if (p->p_dead)
     {
       *t = MACH_PORT_NULL;
+      *t_type = MACH_MSG_TYPE_MOVE_SEND;
       return 0;
     }
 
@@ -96,6 +97,7 @@ S_proc_pid2task (struct proc *callerp,
 
   assert_backtrace (MACH_PORT_VALID (p->p_task));
   *t = p->p_task;
+  *t_type = own_send_right (t, MACH_MSG_TYPE_COPY_SEND);
 
   return 0;
 }
@@ -155,7 +157,7 @@ S_proc_task2proc (struct proc *callerp,
     }
 
   *outproc = ports_get_right (p);
-  *outproc_type = MACH_MSG_TYPE_MAKE_SEND;
+  *outproc_type = own_send_right (outproc, MACH_MSG_TYPE_MAKE_SEND);
   mach_port_deallocate (mach_task_self (), t);
   return 0;
 }
@@ -163,11 +165,12 @@ S_proc_task2proc (struct proc *callerp,
 /* Implement proc_proc2task as described in <hurd/process.defs>. */
 kern_return_t
 S_proc_proc2task (struct proc *p,
-		  task_t *t)
+		  task_t *t, mach_msg_type_name_t *t_type)
 {
   if (!p)
     return EOPNOTSUPP;
   *t = p->p_task;
+  *t_type = own_send_right (t, MACH_MSG_TYPE_COPY_SEND);
   return 0;
 }
 
@@ -190,6 +193,7 @@ S_proc_pid2proc (struct proc *callerp,
   if (p->p_dead)
     {
       *outproc = MACH_PORT_NULL;
+      *outproc_type = MACH_MSG_TYPE_MOVE_SEND;
       return 0;
     }
 
@@ -218,7 +222,7 @@ S_proc_pid2proc (struct proc *callerp,
     }
 
   *outproc = ports_get_right (p);
-  *outproc_type = MACH_MSG_TYPE_MAKE_SEND;
+  *outproc_type = own_send_right (outproc, MACH_MSG_TYPE_MAKE_SEND);
   return 0;
 }
 

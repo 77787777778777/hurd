@@ -51,3 +51,11 @@ pagerref.o: memory_object_U.h
 memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 authintr: auth_requestUser.o
 authintr.o: auth_request_U.h
+trivfserr: ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+# The linker can only change the calls of a static library.
+libtrivfs-libsubst = ../libtrivfs/libtrivfs.a
+trivfserr-LDFLAGS = $(foreach f, \
+	mach_port_mod_refs mach_port_allocate mach_port_deallocate \
+	mach_port_destroy ports_create_port iohelp_dup_iouser \
+	iohelp_create_complex_iouser iohelp_reauth file_check_access \
+	io_restrict_auth io_stat file_utimens file_utimes,-Wl,--wrap=$(f))

@@ -19,6 +19,7 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 #include "ports.h"
+#include "port-head.h"
 #include <hurd/ihash.h>
 #include <assert-backtrace.h>
 
@@ -36,6 +37,7 @@ ports_destroy_right (void *portstruct)
   error_t err;
 
   pthread_mutex_lock (&_ports_lock);
+  _ports_stop_counting (pi);
   port_right = pi->port_right;
   pi->port_right = MACH_PORT_DEAD;
 

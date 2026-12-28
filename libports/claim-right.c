@@ -20,6 +20,7 @@
 
 
 #include "ports.h"
+#include "port-head.h"
 #include <assert-backtrace.h>
 #include <errno.h>
 #include <hurd/ihash.h>
@@ -37,6 +38,7 @@ ports_claim_right (void *portstruct)
      between the old lock-less removal and the clearing of
      pi->port_right used to hit the tombstone abort in libihash. */
   pthread_mutex_lock (&_ports_lock);
+  _ports_stop_counting (pi);
   ret = pi->port_right;
 
   if (ret == MACH_PORT_NULL)

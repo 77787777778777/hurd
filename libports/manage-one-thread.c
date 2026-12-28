@@ -19,6 +19,7 @@
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
 #include "ports.h"
+#include "port-head.h"
 
 void
 ports_manage_port_operations_one_thread (struct port_bucket *bucket,
@@ -78,6 +79,9 @@ ports_manage_port_operations_one_thread (struct port_bucket *bucket,
 	      inp->msgh_protected_payload = (unsigned long) pi;
 	    }
 	}
+
+      if (pi)
+	_ports_count_message (pi);
 
       if (pi)
 	{

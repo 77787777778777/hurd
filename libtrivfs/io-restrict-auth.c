@@ -140,5 +140,5 @@ trivfs_S_io_restrict_auth (struct trivfs_protid *cred,
      ports_get_right above.  */
   ports_port_deref (newcred);
 
-  return 0;
+  return err;
 }

@@ -252,10 +252,10 @@ poke_pages (memory_object_t obj, vm_offset_t start, vm_offset_t end)
     }
 }
 
-/* Flush all the data past the new size from the kernel.  Also force any
-   delayed copies of this data to take place immediately.  (We are implicitly
-   changing the data to zeros and doing it without the kernel's immediate
-   knowledge; accordingly we must help out the kernel thusly.) */
+/* Force any delayed copies of the data past the new size to take place
+   immediately.  (We are implicitly changing the data to zeros and doing it
+   without the kernel's immediate knowledge; accordingly we must help out the
+   kernel thusly.) */
 static void
 force_delayed_copies (struct node *node, off_t length)
 {
@@ -278,10 +278,52 @@ force_delayed_copies (struct node *node, off_t length)
 	  /* XXX should cope with errors from diskfs_get_filemap */
 	  poke_pages (obj, round_page (length), round_page (node->allocsize));
 	  mach_port_deallocate (mach_task_self (), obj);
-	  pager_flush_some (pager, round_page(length),
-			    node->allocsize - length, 1);
 	}
 
+      ports_port_deref (pager);
+    }
+}
+
+/* Take the blocks past LENGTH away from the pager of NODE, but do not free
+   them yet, and flush their pages from the kernel.  Programs which have the
+   file mapped can use it all the time.  So a flush alone does not help: they
+   could get a page back while its block still belongs to the file, and write
+   to it later.  */
+static void
+cut_pages (struct node *node, off_t length)
+{
+  struct disknode *dn = diskfs_node_disknode (node);
+  vm_offset_t start = round_page (length), end;
+  struct pager *pager;
+
+  pthread_rwlock_wrlock (&dn->alloc_lock);
+  end = round_page (node->allocsize);
+  node->allocsize = round_block (length);
+  /* Set our last_page_partially_writable to a pessimistic state -- it
+     won't hurt if it is wrong.  */
+  dn->last_page_partially_writable =
+    trunc_page (node->allocsize) != node->allocsize;
+  pthread_rwlock_unlock (&dn->alloc_lock);
+
+  pthread_mutex_lock (&node_to_page_lock);
+  pager = dn->pager;
+  if (pager)
+    ports_port_ref (pager);
+  pthread_mutex_unlock (&node_to_page_lock);
+
+  if (pager)
+    {
+      if (start < end)
+	{
+	  /* The pager may be about to supply a page which it has read before
+	     ALLOCSIZE changed, and the kernel does not flush what it does not
+	     have yet.  Requests for one object are handled in their order, so
+	     such pages are there when the answer to any flush arrives.  The
+	     answer to the second one comes when nothing past the end is left
+	     to be written, and so the file can grow again.  */
+	  pager_flush_some (pager, start, vm_page_size, 1);
+	  pager_flush_some (pager, start, end - start, 1);
+	}
       ports_port_deref (pager);
     }
 }
@@ -368,6 +410,7 @@ diskfs_truncate (struct node *node, off_t length)
     }
 
   force_delayed_copies (node, length);
+  cut_pages (node, length);
 
   if (length == 0)
     ext2_forget_write_error (node);
@@ -402,13 +445,6 @@ diskfs_truncate (struct node *node, off_t length)
       trunc_triple_indirect (node, end, bptrs + EXT2_TIND_BLOCK, offs, &fbr);
 
       free_block_run_finish (&fbr);
-
-      node->allocsize = round_block (length);
-
-      /* Set our last_page_partially_writable to a pessimistic state -- it
-	 won't hurt if is wrong.  */
-      diskfs_node_disknode (node)->last_page_partially_writable =
-		trunc_page (node->allocsize) != node->allocsize;
 
       diskfs_end_catch_exception ();
     }

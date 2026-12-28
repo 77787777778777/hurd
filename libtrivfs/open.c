@@ -61,26 +61,30 @@ trivfs_open (struct trivfs_control *cntl,
 	  new->hook = 0;
 	  new->realnode = realnode;
 
-	  if (!err && trivfs_protid_create_hook)
+	  if (trivfs_protid_create_hook)
 	    err = (*trivfs_protid_create_hook) (new);
 
 	  if (err)
 	    {
-	      /* Setting REALNODE to null signals the clean routine not to
-		 call the destroy hook, which we deallocate below anyway.  */
+	      /* The clean routine releases PO and with it CNTL.  USER and
+		 REALNODE stay with the caller.  Setting REALNODE to null also
+		 signals the clean routine not to call the destroy hook.  */
+	      new->user = NULL;
 	      new->realnode = MACH_PORT_NULL;
 	      ports_port_deref (new);
 	    }
 	  else
 	    *cred = new;
+
+	  return err;
 	}
+
+      /* Undo what the hook above has done.  */
+      if (trivfs_peropen_create_hook && trivfs_peropen_destroy_hook)
+	(*trivfs_peropen_destroy_hook) (po);
     }
 
-  if (err)
-    {
-      ports_port_deref (cntl);
-      free (po);
-    }
-
+  ports_port_deref (cntl);
+  free (po);
   return err;
 }

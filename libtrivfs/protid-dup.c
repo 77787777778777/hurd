@@ -38,8 +38,12 @@ trivfs_protid_dup (struct trivfs_protid *cred, struct trivfs_protid **dup)
       new->po = cred->po;
       refcount_ref (&new->po->refcnt);
       new->isroot = cred->isroot;
+      new->realnode = MACH_PORT_NULL;
 
       err = iohelp_dup_iouser (&new->user, cred->user);
+      if (!err)
+	err = mach_port_mod_refs (mach_task_self (), cred->realnode,
+				  MACH_PORT_RIGHT_SEND, 1);
       if (err)
 	{
 	  ports_port_deref (new);
@@ -47,14 +51,6 @@ trivfs_protid_dup (struct trivfs_protid *cred, struct trivfs_protid **dup)
 	}
 
       new->realnode = cred->realnode;
-      err = mach_port_mod_refs (mach_task_self (), new->realnode,
-				MACH_PORT_RIGHT_SEND, 1);
-      if (err)
-	{
-	  ports_port_deref (new);
-	  return err;
-	}
-
       new->hook = cred->hook;
 
       if (trivfs_protid_create_hook)

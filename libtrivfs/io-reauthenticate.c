@@ -47,29 +47,34 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
   if (err)
     return err;
 
+  newcred->hook = cred->hook;
+  newcred->po = cred->po;
+  refcount_ref (&newcred->po->refcnt);
+  newcred->realnode = MACH_PORT_NULL;
+
   auth = getauth ();
   newright = ports_get_send_right (newcred);
   assert_backtrace (newright != MACH_PORT_NULL);
 
   err = iohelp_reauth (&newcred->user, auth, rendport, newright, 1);
   mach_port_deallocate (mach_task_self (), auth);
-  if (err)
-    return err;
-
   mach_port_deallocate (mach_task_self (), newright);
-  newcred->isroot = _is_privileged (newcred->user->uids);
+  if (err)
+    newcred->user = NULL;
+  else
+    {
+      newcred->isroot = _is_privileged (newcred->user->uids);
 
-  newcred->hook = cred->hook;
-  newcred->po = cred->po;
-  refcount_ref (&newcred->po->refcnt);
+      do
+	err = io_restrict_auth (newcred->po->cntl->underlying,
+				&newcred->realnode,
+				newcred->user->uids->ids,
+				newcred->user->uids->num,
+				newcred->user->gids->ids,
+				newcred->user->gids->num);
+      while (err == EINTR);
+    }
 
-  do
-    err = io_restrict_auth (newcred->po->cntl->underlying, &newcred->realnode,
-			    newcred->user->uids->ids,
-			    newcred->user->uids->num,
-			    newcred->user->gids->ids,
-			    newcred->user->gids->num);
-  while (err == EINTR);
   if (!err && trivfs_protid_create_hook)
     {
       do
@@ -83,8 +88,13 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
     /* Signal that the user destroy hook shouldn't be called on NEWCRED.  */
     newcred->realnode = MACH_PORT_NULL;
 
-  mach_port_move_member (mach_task_self (), newcred->pi.port_right,
-			 cred->po->cntl->protid_bucket->portset);
+  if (newcred->user)
+    /* The client may have got the new port already, and may even have sent
+       the next request to it, so serve it after an error, too.  */
+    mach_port_move_member (mach_task_self (), newcred->pi.port_right,
+			   cred->po->cntl->protid_bucket->portset);
+  else
+    ports_destroy_right (newcred);
 
   ports_port_deref (newcred);
 

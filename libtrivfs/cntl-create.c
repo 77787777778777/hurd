@@ -67,28 +67,23 @@ trivfs_create_control (mach_port_t underlying,
       (*control)->underlying = underlying;
       (*control)->protid_class = protid_class;
       (*control)->protid_bucket = protid_bucket;
+      (*control)->filesys_id = MACH_PORT_NULL;
+      (*control)->file_id = MACH_PORT_NULL;
+      (*control)->hook = 0;
       err = mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
 				&(*control)->filesys_id);
+      if (! err)
+	err = mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
+				  &(*control)->file_id);
       if (err)
 	{
+	  /* UNDERLYING stays with the caller.  The clean routine releases the
+	     rest, the classes and buckets too.  */
+	  (*control)->underlying = MACH_PORT_NULL;
 	  ports_port_deref (*control);
-	  goto out;
 	}
-      
-      err = mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
-				&(*control)->file_id);
-      if (err)
-	{
-	  mach_port_destroy (mach_task_self (), (*control)->filesys_id);
-	  ports_port_deref (*control);
-	  goto out;
-	}
-
-      (*control)->hook = 0;
     }
-
-out:
-  if (err)
+  else
     {
       trivfs_remove_control_port_class (control_class);
       trivfs_remove_protid_port_class (protid_class);

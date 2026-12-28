@@ -52,7 +52,9 @@ trivfs_clean_protid (void *arg)
         free (cred->po);
       }
 
-  iohelp_free_iouser (cred->user);
+  /* A protid which was not finished may have no user.  */
+  if (cred->user)
+    iohelp_free_iouser (cred->user);
 
   if (cred->realnode != MACH_PORT_NULL)
     mach_port_deallocate (mach_task_self (), cred->realnode);

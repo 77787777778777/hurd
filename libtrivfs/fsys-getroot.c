@@ -90,13 +90,16 @@ trivfs_S_fsys_getroot (struct trivfs_control *cntl,
 
   err = iohelp_create_complex_iouser (&user, uids, nuids, gids, ngids);
   if (err)
-    return err;
+    {
+      mach_port_deallocate (mach_task_self (), new_realnode);
+      return err;
+    }
 
   /* Validate permissions.  */
   if (! trivfs_check_access_hook)
     err = file_check_access (new_realnode, &perms);
   else
-    (*trivfs_check_access_hook) (cntl, user, new_realnode, &perms);
+    err = (*trivfs_check_access_hook) (cntl, user, new_realnode, &perms);
   if (! err
       && (flags & (O_READ|O_WRITE|O_EXEC) & perms)
       != (flags & (O_READ|O_WRITE|O_EXEC)))

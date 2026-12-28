@@ -1,0 +1,378 @@
+/* Test the life of the ports of libports.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License as
+   published by the Free Software Foundation; either version 2, or (at
+   your option) any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with the GNU Hurd.  If not, see <https://www.gnu.org/licenses/>.  */
+
+/* A server thread answers each request with the number of the object that
+   the port stands for.  Objects are made, asked and dropped, in several
+   ways, and the clean routine of each must run exactly once.
+
+   The last case drops the only send right while the request is on its way,
+   and then makes another object of the same size.  The request must be
+   answered by its own object or not at all.  A libports which holds the
+   thread that receives a message with the id HELD_ID, before that thread
+   looks the port up, widens the window for this.  */
+
+#include <errno.h>
+#include <error.h>
+#include <hurd.h>
+#include <hurd/ports.h>
+#include <mach.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define REQUEST_ID 987700
+#define HELD_ID 987701
+
+#define ROUNDS 100
+#define HELD_ROUNDS 3
+#define OBJECTS 1000
+/* Numbers start here, so that none of them looks like success.  */
+#define BASE 1000
+
+/* How long an answer may take, in milliseconds.  */
+#define LIMIT 5000
+#define CLEAN_LIMIT 60000
+
+struct object
+{
+  struct port_info pi;
+  int number;
+  /* Too big for the caches of malloc which are per thread.  */
+  char room[3000];
+};
+
+static struct port_bucket *bucket;
+static struct port_class *class;
+static int made;
+static int cleaned[OBJECTS];
+static int failed;
+
+static void
+clean (void *p)
+{
+  struct object *o = p;
+
+  __atomic_add_fetch (&cleaned[o->number - BASE], 1, __ATOMIC_RELAXED);
+}
+
+static int
+demuxer (mach_msg_header_t *in, mach_msg_header_t *out)
+{
+  mig_reply_header_t *reply = (mig_reply_header_t *) out;
+  struct object *o;
+
+  if (in->msgh_id != REQUEST_ID && in->msgh_id != HELD_ID)
+    return ports_notify_server (in, out);
+
+  o = ports_lookup_payload (bucket, in->msgh_protected_payload, class);
+  if (o)
+    {
+      reply->RetCode = o->number;
+      ports_port_deref (o);
+    }
+  else
+    reply->RetCode = EOPNOTSUPP;
+  return 1;
+}
+
+static void *
+serve (void *arg)
+{
+  ports_manage_port_operations_multithread (bucket, demuxer, 0, 0, 0);
+  return 0;
+}
+
+static void
+check (error_t err, const char *what)
+{
+  if (err)
+    error (2, err, "%s", what);
+}
+
+static void
+result (const char *name, int ok)
+{
+  printf ("%s: %s\n", ok ? "pass" : "FAIL", name);
+  failed |= ! ok;
+}
+
+/* A new object, with one reference for the caller.  */
+static struct object *
+make (void)
+{
+  struct object *o;
+
+  check (ports_create_port (class, bucket, sizeof *o, &o),
+	 "ports_create_port");
+  o->number = BASE + made++;
+  return o;
+}
+
+static mach_port_t
+right (struct object *o)
+{
+  mach_port_t port = ports_get_send_right (o);
+
+  if (port == MACH_PORT_NULL)
+    error (2, errno, "ports_get_send_right");
+  return port;
+}
+
+static void
+release (mach_port_t port)
+{
+  check (mach_port_deallocate (mach_task_self (), port),
+	 "mach_port_deallocate");
+}
+
+/* Send a request to PORT, and return the reply port for its answer.  */
+static mach_port_t
+send_request (mach_port_t port, int id)
+{
+  mach_port_t reply = mach_reply_port ();
+  mach_msg_header_t msg;
+
+  memset (&msg, 0, sizeof msg);
+  msg.msgh_bits = MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND,
+				  MACH_MSG_TYPE_MAKE_SEND_ONCE);
+  msg.msgh_size = sizeof msg;
+  msg.msgh_remote_port = port;
+  msg.msgh_local_port = reply;
+  msg.msgh_id = id;
+  check (mach_msg (&msg, MACH_SEND_MSG, sizeof msg, 0, MACH_PORT_NULL,
+		   MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL), "send");
+  return reply;
+}
+
+/* The answer which comes to REPLY, or -1.  */
+static int
+answer (mach_port_t reply)
+{
+  struct
+  {
+    mig_reply_header_t reply;
+    char trailer[64];
+  } msg;
+  error_t err;
+
+  err = mach_msg (&msg.reply.Head, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+		  sizeof msg, reply, LIMIT, MACH_PORT_NULL);
+  mach_port_mod_refs (mach_task_self (), reply, MACH_PORT_RIGHT_RECEIVE, -1);
+  return err ? -1 : msg.reply.RetCode;
+}
+
+static int
+ask (mach_port_t port)
+{
+  return answer (send_request (port, REQUEST_ID));
+}
+
+/* A port which loses its last send right.  */
+static int
+plain (int i)
+{
+  struct object *o = make ();
+  int number = o->number, ok;
+  mach_port_t port = right (o);
+
+  ports_port_deref (o);
+  ok = ask (port) == number;
+  release (port);
+  return ok;
+}
+
+static int
+destroyed (int i)
+{
+  struct object *o = make ();
+  mach_port_t port = right (o);
+  int ok = ask (port) == o->number;
+
+  check (ports_destroy_right (o), "ports_destroy_right");
+  ports_port_deref (o);
+  release (port);
+  return ok;
+}
+
+static int
+claimed (int i)
+{
+  struct object *o = make ();
+  mach_port_t port = right (o), receive;
+  int ok = ask (port) == o->number;
+
+  receive = ports_claim_right (o);
+  check (mach_port_mod_refs (mach_task_self (), receive,
+			     MACH_PORT_RIGHT_RECEIVE, -1), "destroy");
+  release (port);
+  ports_port_deref (o);
+  return ok;
+}
+
+static int
+reallocated (int i)
+{
+  struct object *o = make ();
+  mach_port_t old = right (o), new;
+  int number = o->number;
+  int ok = ask (old) == number;
+
+  ports_reallocate_port (o);
+  new = right (o);
+  release (old);
+  ports_port_deref (o);
+  ok &= ask (new) == number;
+  release (new);
+  return ok;
+}
+
+/* The receive right of FROM goes to TO, which in every other round has
+   senders of its own.  */
+static int
+transferred (int i)
+{
+  struct object *to = make (), *from = make ();
+  int number = to->number;
+  mach_port_t port = right (from), old = MACH_PORT_NULL;
+  int ok = ask (port) == from->number;
+
+  if (i % 2)
+    old = right (to);
+  check (ports_transfer_right (to, from), "ports_transfer_right");
+  ports_port_deref (from);
+  ports_port_deref (to);
+  ok &= ask (port) == number;
+  release (port);
+  if (old != MACH_PORT_NULL)
+    release (old);
+  return ok;
+}
+
+/* In every other round the right has a sender when it is imported.  */
+static int
+imported (int i)
+{
+  struct object *o;
+  mach_port_t receive, port;
+  int number = BASE + made++, ok;
+
+  check (mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
+			     &receive), "mach_port_allocate");
+  if (i % 2)
+    check (mach_port_insert_right (mach_task_self (), receive, receive,
+				   MACH_MSG_TYPE_MAKE_SEND), "insert");
+  check (ports_import_port (class, bucket, receive, sizeof *o, &o),
+	 "ports_import_port");
+  o->number = number;
+  port = i % 2 ? receive : right (o);
+  ports_port_deref (o);
+  ok = ask (port) == number;
+  release (port);
+  return ok;
+}
+
+static int
+held (void)
+{
+  /* The spacers keep the freed block of the first object in one piece.  */
+  void *before = malloc (64);
+  struct object *o = make ();
+  void *after = malloc (64);
+  struct object *other;
+  int number = o->number, got, ok;
+  mach_port_t port = right (o), reply;
+
+  ports_port_deref (o);
+  reply = send_request (port, HELD_ID);
+  usleep (100 * 1000);
+  release (port);
+  usleep (200 * 1000);
+  other = make ();
+  got = answer (reply);
+  ok = got == number || got == EOPNOTSUPP;
+  if (! ok)
+    printf ("the request to object %d was answered with %d, the other object "
+	    "is %d\n", number, got, other->number);
+  ports_port_deref (other);
+  free (before);
+  free (after);
+  return ok;
+}
+
+int
+main (void)
+{
+  static const struct
+  {
+    const char *name;
+    int (*run) (int);
+  } cases[] = {
+    { "a port which loses its senders", plain },
+    { "ports_destroy_right", destroyed },
+    { "ports_claim_right", claimed },
+    { "ports_reallocate_port", reallocated },
+    { "ports_transfer_right", transferred },
+    { "ports_import_port", imported },
+  };
+  pthread_t thread;
+  int i, c, wrong, waited;
+
+  setvbuf (stdout, NULL, _IOLBF, 0);
+  bucket = ports_create_bucket ();
+  class = ports_create_class (clean, 0);
+  if (! bucket || ! class)
+    error (2, errno, "no bucket or class");
+  errno = pthread_create (&thread, NULL, serve, NULL);
+  if (errno)
+    error (2, errno, "pthread_create");
+
+  for (c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+      for (wrong = 0, i = 0; i < ROUNDS; i++)
+	wrong += ! cases[c].run (i);
+      if (wrong)
+	printf ("%d of %d requests not answered as expected\n", wrong, ROUNDS);
+      result (cases[c].name, ! wrong);
+    }
+
+  for (wrong = 0, i = 0; i < HELD_ROUNDS; i++)
+    wrong += ! held ();
+  result ("a request and the end of its port at the same time", ! wrong);
+
+  /* The reference of a destroyed port is dropped when every thread of the
+     server has been idle once, which takes some seconds.  */
+  for (waited = 0; waited < CLEAN_LIMIT; waited += 10)
+    {
+      for (i = 0; i < made && cleaned[i]; i++)
+	;
+      if (i == made)
+	break;
+      usleep (10 * 1000);
+    }
+  usleep (200 * 1000);
+  for (wrong = 0, i = 0; i < made; i++)
+    wrong += cleaned[i] != 1;
+  if (wrong)
+    printf ("%d of %d clean routines did not run exactly once\n", wrong, made);
+  result ("every clean routine runs once", ! wrong);
+
+  return failed;
+}

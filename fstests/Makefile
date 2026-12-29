@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c replyright.c blockedsig.c portlife.c nodeerr.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill replyright blockedsig portlife nodeerr # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c replyright.c blockedsig.c portlife.c nodeerr.c cutswapped.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill replyright blockedsig portlife nodeerr cutswapped # opendisk fdtests
 
 include ../Makeconf
 
@@ -30,6 +30,7 @@ opendisk: opendisk.o
 blockedsig: blockedsig.o
 connq: connq.o
 coredump: coredump.o
+cutswapped: cutswapped.o
 fdtests: fdtests.o
 orphan: orphan.o
 forkkill: forkkill.o

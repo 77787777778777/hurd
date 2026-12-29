@@ -22,8 +22,10 @@
    of io_restrict_auth fail.  The translator must pass the error on, and hold
    the same rights afterwards.
 
-   With -s the translator is a socket server, /hurd/pflocal say, and the
-   failure is that of an authentication whose rendezvous port dies.  */
+   With -s the translator is a socket server, /hurd/pflocal say.  The failure
+   is that of an authentication whose rendezvous port dies, and then the calls
+   which take a port are made, each so that it succeeds and so that it fails:
+   the translator must release the port once.  */
 
 #include <errno.h>
 #include <error.h>
@@ -245,6 +247,123 @@ reauthenticate_dead (mach_port_t root)
   mach_port_deallocate (mach_task_self (), sock);
 }
 
+/* Return a name of the translator for PORT which has one right more than the
+   translator knows of, so that the name stays when it releases one right too
+   many.  The translator has PORT's receive right if OWN is set.  */
+static mach_port_name_t
+one_more (mach_port_t port, int own)
+{
+  mach_port_name_t *names;
+  mach_port_type_t *types;
+  mach_msg_type_number_t nnames, ntypes, i;
+
+  if (! own)
+    {
+      check (mach_port_insert_right (server, ++spare, port,
+				     MACH_MSG_TYPE_COPY_SEND),
+	     "insert in server");
+      return spare;
+    }
+
+  /* The right can only be inserted under the name of the receive right.  */
+  check (mach_port_names (server, &names, &nnames, &types, &ntypes),
+	 "mach_port_names");
+  for (i = 0; i < nnames; i++)
+    if ((types[i] & MACH_PORT_TYPE_RECEIVE)
+	&& ! mach_port_insert_right (server, names[i], port,
+				     MACH_MSG_TYPE_COPY_SEND))
+      return names[i];
+  error (2, 0, "the translator does not receive on the port");
+  return MACH_PORT_NULL;
+}
+
+/* A call which passed PORT to the translator has given ERR, and should have
+   given WANT.  See that the translator holds no other right for it than the
+   one which one_more has put under NAME.  */
+static void
+released (const char *call, error_t err, error_t want, mach_port_t port,
+	  mach_port_name_t name)
+{
+  mach_port_urefs_t refs = 0;
+  char line[100];
+
+  if (err != want)
+    printf ("%s gave %s\n", call, err ? strerror (err) : "success");
+  mach_port_get_refs (server, name, MACH_PORT_RIGHT_SEND, &refs);
+  if (refs != 1)
+    printf ("%u rights for the port, 1 expected\n", refs);
+  snprintf (line, sizeof line, "%s which %s releases the port once", call,
+	    want ? "fails" : "succeeds");
+  result (line, err == want && refs == 1);
+
+  /* The next call wants to find one right again.  */
+  if (refs == 0)
+    check (mach_port_insert_right (server, name, port,
+				   MACH_MSG_TYPE_COPY_SEND),
+	   "insert in server");
+  else if (refs > 1)
+    check (mach_port_mod_refs (server, name, MACH_PORT_RIGHT_SEND,
+			       1 - (int) refs), "mod_refs in server");
+}
+
+static void
+socket_calls (mach_port_t root)
+{
+  mach_port_t sock[4], addr, unbound, port = mach_reply_port ();
+  mach_port_name_t name;
+  static char data[1024];
+  vm_size_t amount;
+  error_t err;
+  int i;
+
+  for (i = 0; i < 4; i++)
+    check (socket_create (root, i < 2 ? SOCK_DGRAM : SOCK_STREAM, 0,
+			  &sock[i]), "socket_create");
+  check (socket_fabricate_address (root, AF_LOCAL, &addr),
+	 "socket_fabricate_address");
+  check (socket_fabricate_address (root, AF_LOCAL, &unbound),
+	 "socket_fabricate_address");
+
+  name = one_more (addr, 1);
+  err = socket_bind (sock[0], addr);
+  released ("socket_bind", err, 0, addr, name);
+  err = socket_bind (sock[1], addr);
+  released ("socket_bind", err, EADDRINUSE, addr, name);
+  err = socket_send (sock[1], addr, 0, data, 1, NULL, MACH_MSG_TYPE_COPY_SEND,
+		     0, NULL, 0, &amount);
+  released ("socket_send to an address", err, 0, addr, name);
+  err = socket_connect (sock[1], addr);
+  released ("socket_connect", err, 0, addr, name);
+
+  name = one_more (unbound, 1);
+  err = socket_connect (sock[1], unbound);
+  released ("socket_connect", err, ECONNREFUSED, unbound, name);
+  err = socket_send (sock[1], unbound, 0, data, 1, NULL,
+		     MACH_MSG_TYPE_COPY_SEND, 0, NULL, 0, &amount);
+  released ("socket_send to an address", err, ECONNREFUSED, unbound, name);
+
+  name = one_more (sock[3], 1);
+  err = socket_connect2 (sock[2], sock[3]);
+  released ("socket_connect2", err, 0, sock[3], name);
+  err = socket_connect2 (sock[2], sock[3]);
+  released ("socket_connect2", err, EISCONN, sock[3], name);
+
+  /* Send a port to a socket which has no room.  */
+  check (mach_port_insert_right (mach_task_self (), port, port,
+				 MACH_MSG_TYPE_MAKE_SEND), "insert_right");
+  check (io_set_some_openmodes (sock[2], O_NONBLOCK), "io_set_some_openmodes");
+  do
+    err = socket_send (sock[2], MACH_PORT_NULL, 0, data, sizeof data, NULL,
+		       MACH_MSG_TYPE_COPY_SEND, 0, NULL, 0, &amount);
+  while (! err);
+  if (err != EWOULDBLOCK)
+    error (2, err, "filling a socket");
+  name = one_more (port, 0);
+  err = socket_send (sock[2], MACH_PORT_NULL, 0, data, sizeof data, &port,
+		     MACH_MSG_TYPE_COPY_SEND, 1, NULL, 0, &amount);
+  released ("socket_send of a port", err, EWOULDBLOCK, port, name);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -296,6 +415,7 @@ main (int argc, char **argv)
   if (sockets)
     {
       reauthenticate_dead (root);
+      socket_calls (root);
       fsys_goaway (control, FSYS_GOAWAY_FORCE);
       return failed;
     }

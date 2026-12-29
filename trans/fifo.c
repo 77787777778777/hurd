@@ -231,8 +231,12 @@ close_hook (struct trivfs_peropen *po)
   was_active = (active_fifo == pipe);
 
   if (was_active)
-    /* See if PIPE should cease to be the user-visible face of this fifo.  */
-    detach = ((flags & O_READ) && pipe->readers == 1);
+    /* See if PIPE should cease to be the user-visible face of this fifo:
+       with its last reader, or when it is freed because a writer was its
+       last user.  */
+    detach = ((flags & O_READ)
+	      ? pipe->readers == 1
+	      : pipe->readers == 0 && pipe->writers == 1);
   else
     /* Let others have their fun.  */
     pthread_mutex_unlock (&active_fifo_lock);

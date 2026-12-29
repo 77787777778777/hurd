@@ -108,13 +108,11 @@ expect (int held, off_t start, off_t len)
     }
 }
 
-/* Another process waits for a read lock on the region, which a write lock is
-   in the way of, and the write lock becomes a read lock on NEW_LEN bytes at
-   NEW_START.  */
-static void
-wakes (int fd, off_t start, off_t len, off_t new_start, off_t new_len)
+/* Another process begins to wait for a read lock on the region, which a write
+   lock is in the way of.  */
+static pid_t
+reader (off_t start, off_t len)
 {
-  int status;
   pid_t child = fork ();
 
   if (child == 0)
@@ -125,13 +123,28 @@ wakes (int fd, off_t start, off_t len, off_t new_start, off_t new_len)
       _exit (lock (own, F_SETLKW, F_RDLCK, start, len) == 0 ? 0 : 1);
     }
   sleep (1);
-  if (waitpid (child, &status, WNOHANG) == child)
-    {
-      printf ("  the reader did not wait\n");
-      bad = 1;
-      return;
-    }
-  set (fd, F_RDLCK, new_start, new_len);
+  return child;
+}
+
+/* The reader still waits.  */
+static int
+waits (pid_t child)
+{
+  int status;
+
+  if (waitpid (child, &status, WNOHANG) != child)
+    return 1;
+  printf ("  the reader did not wait\n");
+  bad = 1;
+  return 0;
+}
+
+/* The reader has to get the region now.  */
+static void
+woken (pid_t child, off_t start, off_t len)
+{
+  int status;
+
   waitpid (child, &status, 0);
   if (!WIFEXITED (status) || WEXITSTATUS (status) != 0)
     {
@@ -139,6 +152,20 @@ wakes (int fd, off_t start, off_t len, off_t new_start, off_t new_len)
 	      " woken\n", (long) start, (long) len);
       bad = 1;
     }
+}
+
+/* A process waits for the region, and the write lock on it becomes a lock of
+   TYPE on NEW_LEN bytes at NEW_START.  */
+static void
+wakes (int fd, off_t start, off_t len, int type, off_t new_start,
+       off_t new_len)
+{
+  pid_t child = reader (start, len);
+
+  if (!waits (child))
+    return;
+  set (fd, type, new_start, new_len);
+  woken (child, start, len);
 }
 
 /* The whole file.  */
@@ -159,7 +186,7 @@ static void
 waiter (int fd)
 {
   set (fd, F_WRLCK, 0, 0);
-  wakes (fd, 0, 0, 0, 0);
+  wakes (fd, 0, 0, F_RDLCK, 0, 0);
 }
 
 /* A part of a lock: at its start, in its middle, at its end.  */
@@ -186,9 +213,42 @@ static void
 waiter_part (int fd)
 {
   set (fd, F_WRLCK, 10, 30);
-  wakes (fd, 20, 10, 20, 10);
+  wakes (fd, 20, 10, F_RDLCK, 20, 10);
   expect (F_WRLCK, 10, 10);
   expect (F_WRLCK, 30, 10);
+}
+
+/* The part of a lock which another process waits for is unlocked.  */
+static void
+waiter_unlock (int fd)
+{
+  off_t at;
+
+  for (at = 10; at < 40; at += 10)
+    {
+      /* The lock of the last reader can be there for a moment after that
+	 has ended, so wait for it.  */
+      if (lock (fd, F_SETLKW, F_WRLCK, 10, 30))
+	_exit (2);
+      wakes (fd, at, 10, F_UNLCK, at, 10);
+    }
+}
+
+/* The middle of a lock is unlocked, while another process waits for a part
+   above it.  Then that is unlocked, too.  */
+static void
+waiter_above (int fd)
+{
+  pid_t child;
+
+  set (fd, F_WRLCK, 10, 30);
+  child = reader (30, 10);
+  set (fd, F_UNLCK, 20, 10);
+  sleep (1);
+  if (!waits (child))
+    return;
+  set (fd, F_UNLCK, 30, 10);
+  woken (child, 30, 10);
 }
 
 /* A lock without an end, converted in its middle and then from a byte on.  */
@@ -314,6 +374,8 @@ static const struct
     { "middle", middle },
     { "tail", tail },
     { "waiter-part", waiter_part },
+    { "waiter-unlock", waiter_unlock },
+    { "waiter-above", waiter_above },
     { "endless", endless },
     { "around", around },
     { "across-start", across_start },

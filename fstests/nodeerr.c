@@ -22,6 +22,11 @@
    of io_restrict_auth fail.  The translator must pass the error on, and hold
    the same rights afterwards.
 
+   It can also let the translator wait for the answer.  A process which changes
+   its user drops its right to the old port as soon as it has the new one, and
+   the translator still asks the node then.  It must not be interrupted because
+   nobody has a right to the old port any more.
+
    With -s the translator is a socket server, /hurd/pflocal say, and the
    failure is that of an authentication whose rendezvous port dies.  */
 
@@ -46,6 +51,7 @@
 #define ID_FILE_CHECK_ACCESS 20009
 #define ID_IO_RESTRICT_AUTH 21015
 #define ID_IO_DUPLICATE 21016
+#define ID_INTERRUPT_OPERATION 33000
 
 /* A name in the translator's space which it does not use itself.  Every call
    takes the next one: the kernel gives a name which was released to the next
@@ -56,6 +62,9 @@ static mach_port_t node;	/* The underlying node.  */
 static task_t server;		/* The translator.  */
 static int refuse;		/* The answer to io_restrict_auth.  */
 static int refused;
+static int late;		/* Answer io_restrict_auth later.  */
+static int waiting;		/* A caller of it waits for its answer.  */
+static int interrupted;		/* The caller was told to give up.  */
 static int failed;
 
 struct reply
@@ -75,6 +84,8 @@ struct reply
     } number;
   } u;
 };
+
+static struct reply late_answer;
 
 static void *
 serve (void *arg)
@@ -124,7 +135,18 @@ serve (void *arg)
 	  out.type.msgt_size = 64;
 	  out.u.port.name = node;
 	  size = sizeof out;
+	  if (in.head.msgh_id == ID_IO_RESTRICT_AUTH
+	      && __atomic_load_n (&late, __ATOMIC_SEQ_CST))
+	    {
+	      late_answer = out;
+	      __atomic_store_n (&waiting, 1, __ATOMIC_SEQ_CST);
+	      continue;
+	    }
 	  break;
+	case ID_INTERRUPT_OPERATION:
+	  /* Do as a server which has too much to do to answer in time.  */
+	  __atomic_store_n (&interrupted, 1, __ATOMIC_SEQ_CST);
+	  continue;
 	case ID_FILE_CHECK_ACCESS:
 	  out.u.number.value = O_READ | O_WRITE | O_EXEC;
 	  size = sizeof out;
@@ -223,6 +245,46 @@ reauthenticate (mach_port_t root, const char *name)
   mach_port_destroy (mach_task_self (), rend);
 }
 
+/* Reauthenticate ROOT, and drop the only right to it as soon as the new port
+   is there.  The node answers three seconds later.  */
+static void
+drop_old_port (mach_port_t root)
+{
+  mach_port_t rend = mach_reply_port (), new = MACH_PORT_NULL;
+  int allowed, i;
+  error_t err;
+
+  __atomic_store_n (&late, 1, __ATOMIC_SEQ_CST);
+  check (io_reauthenticate (root, rend, MACH_MSG_TYPE_MAKE_SEND),
+	 "io_reauthenticate");
+  check (auth_user_authenticate (getauth (), rend, MACH_MSG_TYPE_MAKE_SEND,
+				 &new), "auth_user_authenticate");
+  while (! __atomic_load_n (&waiting, __ATOMIC_SEQ_CST))
+    usleep (10 * 1000);
+  mach_port_deallocate (mach_task_self (), root);
+
+  for (i = 0; i < 300; i++)
+    if (! __atomic_load_n (&interrupted, __ATOMIC_SEQ_CST))
+      usleep (10 * 1000);
+  if (interrupted)
+    {
+      printf ("the translator wants to interrupt the call to the node\n");
+      sleep (3);		/* It does not wait for ever for that.  */
+    }
+  __atomic_store_n (&late, 0, __ATOMIC_SEQ_CST);
+  mach_msg (&late_answer.head, MACH_SEND_MSG, sizeof late_answer, 0,
+	    MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+
+  /* This goes through the translator to the node.  */
+  err = file_check_access (new, &allowed);
+  if (err)
+    printf ("file_check_access on the new port gave %s\n", strerror (err));
+  result ("io_reauthenticate goes on when the old port is dropped",
+	  ! interrupted && ! err);
+  mach_port_deallocate (mach_task_self (), new);
+  mach_port_destroy (mach_task_self (), rend);
+}
+
 /* Start io_reauthenticate on a socket of the translator, which ROOT is, and
    end the rendezvous port before anybody authenticates on it.  The call
    fails then, and the translator must release the port once.  */
@@ -316,6 +378,9 @@ main (int argc, char **argv)
   result ("io_restrict_auth passes on the node's error", err == EIO);
 
   reauthenticate (root, "io_reauthenticate which fails keeps the rights");
+
+  refuse = 0;
+  drop_old_port (root);
 
   fsys_goaway (control, FSYS_GOAWAY_FORCE);
   return failed;

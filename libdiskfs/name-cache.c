@@ -186,11 +186,15 @@ hash (ino64_t dir_cache_id, const char *name)
 void
 diskfs_enter_lookup_cache (struct node *dir, struct node *np, const char *name)
 {
-  unsigned long key = hash (dir->cache_id, name);
+  unsigned long key;
   ino64_t value = np ? np->cache_id : 0;
   struct cache_bucket *bucket;
   int i = 0, found;
 
+  if (! diskfs_cache_dotdot && strcmp (name, "..") == 0)
+    return;
+
+  key = hash (dir->cache_id, name);
   pthread_mutex_lock (&cache_lock);
   found = lookup (dir->cache_id, name, key, &bucket, &i);
   if (! found)

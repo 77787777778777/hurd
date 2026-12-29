@@ -269,6 +269,9 @@ struct pending_user
 
     /* The port to pass back to the user.  */
     mach_port_t passthrough;
+
+    int taken;			/* A server has removed this from the table.  */
+    int done;			/* It has set PASSTHROUGH, its last access.  */
   };
 
 /* A pending server.  */
@@ -305,6 +308,8 @@ S_auth_user_authenticate (struct authhandle *userauth,
     return EINVAL;
 
   u.user = userauth;
+  u.taken = 0;
+  u.done = 0;
   pthread_cond_init (&u.wakeup, NULL);
 
   pthread_mutex_lock (&pending_lock);
@@ -332,18 +337,23 @@ S_auth_user_authenticate (struct authhandle *userauth,
   }
 
   ports_interrupt_self_on_port_death (userauth, rendezvous);
-  /* Wait for server answer.  */
-  if (pthread_hurd_cond_wait_np (&u.wakeup, &pending_lock) &&
-      hurd_ihash_find (&pending_users, rendezvous))
-    /* We were interrupted; remove our record.  */
-    {
-      hurd_ihash_locp_remove (&pending_users, u.locp);
+  /* Wait for server answer.  Once a server has taken our record, it will use
+     it again after its reply, so then we stay even if we are interrupted.  */
+  while (! u.done)
+    if (pthread_hurd_cond_wait_np (&u.wakeup, &pending_lock) && ! u.taken)
+      /* We were interrupted; remove our record.  */
+      {
+	/* Another call with the same RENDEZVOUS may have replaced it.  */
+	if (hurd_ihash_find (&pending_users, rendezvous) == &u)
+	  hurd_ihash_locp_remove (&pending_users, u.locp);
+	ports_port_deref (userauth);
 
-      /* Was it a normal interruption or did RENDEZVOUS die?  */
-      mach_port_type_t type;
-      mach_port_type (mach_task_self (), rendezvous, &type);
-      err = type & MACH_PORT_TYPE_DEAD_NAME ? EINVAL : EINTR;
-    }
+	/* Was it a normal interruption or did RENDEZVOUS die?  */
+	mach_port_type_t type;
+	mach_port_type (mach_task_self (), rendezvous, &type);
+	err = type & MACH_PORT_TYPE_DEAD_NAME ? EINVAL : EINTR;
+	break;
+      }
 
   pthread_mutex_unlock (&pending_lock);
 
@@ -397,9 +407,15 @@ S_auth_server_authenticate (struct authhandle *serverauth,
       err = hurd_ihash_add (&pending_servers, rendezvous, &s);
       if (! err)
         {
+	  int interrupted;
+
 	  ports_interrupt_self_on_port_death (serverauth, rendezvous);
-	  if (pthread_hurd_cond_wait_np (&s.wakeup, &pending_lock) &&
-	      hurd_ihash_find (&pending_servers, rendezvous))
+	  /* The user removes our record when it arrives.  */
+	  do
+	    interrupted = pthread_hurd_cond_wait_np (&s.wakeup, &pending_lock);
+	  while (! interrupted
+		 && hurd_ihash_find (&pending_servers, rendezvous) == &s);
+	  if (hurd_ihash_find (&pending_servers, rendezvous) == &s)
 	    /* We were interrupted; remove our record.  */
 	    {
 	      hurd_ihash_locp_remove (&pending_servers, s.locp);
@@ -425,6 +441,7 @@ S_auth_server_authenticate (struct authhandle *serverauth,
 
       /* Remove it from the pending list.  */
       hurd_ihash_locp_remove (&pending_users, u->locp);
+      u->taken = 1;
 
       /* Found it!  */
       user = u->user;
@@ -445,6 +462,7 @@ S_auth_server_authenticate (struct authhandle *serverauth,
 
       /* Give the user the new port and wake the RPC up.  */
       u->passthrough = newport;
+      u->done = 1;
 
       pthread_cond_signal (&u->wakeup);
     }

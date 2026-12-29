@@ -28,6 +28,16 @@
 
 #include "socket_S.h"
 
+/* Deallocate ADDR's send right, which we get as a side effect of an rpc with
+   ADDR as an argument.  Only for a request that succeeds: the message loop
+   deallocates all rights of one that fails.  */
+static void
+release_addr_right (struct addr *addr)
+{
+  mach_port_deallocate (mach_task_self (),
+			((struct port_info *) addr)->port_right);
+}
+
 /* Connect two sockets */
 kern_return_t
 S_socket_connect2 (struct sock_user *user1, struct sock_user *user2)
@@ -43,8 +53,10 @@ S_socket_connect2 (struct sock_user *user1, struct sock_user *user2)
 
   /* Since USER2 isn't in the receiver position in the rpc, we get a send
      right for it (although we only use the receive right with the same
-     name); be sure it's deallocated!  */
-  mach_port_deallocate (mach_task_self (), user2->pi.port_right);
+     name); be sure it's deallocated!  The message loop does that for a
+     request which failed.  */
+  if (!err)
+    mach_port_deallocate (mach_task_self (), user2->pi.port_right);
 
   return err;
 }
@@ -91,10 +103,6 @@ S_socket_connect (struct sock_user *user, struct addr *addr)
 
   if (! addr)
     return ECONNREFUSED;
-
-  /* Deallocate ADDR's send right, which we get as a side effect of the rpc. */
-  mach_port_deallocate (mach_task_self (),
-			((struct port_info *)addr)->port_right);
 
   if (! user)
     return EOPNOTSUPP;
@@ -201,6 +209,8 @@ S_socket_connect (struct sock_user *user, struct addr *addr)
 	sock_deref (peer);
     }
 
+  if (!err)
+    release_addr_right (addr);
   return err;
 }
 
@@ -284,17 +294,18 @@ S_socket_accept (struct sock_user *user,
 kern_return_t
 S_socket_bind (struct sock_user *user, struct addr *addr)
 {
+  error_t err;
+
   if (! addr)
     return EADDRNOTAVAIL;
-
-  /* Deallocate ADDR's send right, which we get as a side effect of the rpc. */
-  mach_port_deallocate (mach_task_self (),
-			((struct port_info *)addr)->port_right);
 
   if (! user)
     return EOPNOTSUPP;
 
-  return sock_bind (user->sock, addr);
+  err = sock_bind (user->sock, addr);
+  if (!err)
+    release_addr_right (addr);
+  return err;
 }
 
 /* Shutdown a socket for reading or writing.  */
@@ -415,20 +426,17 @@ S_socket_send (struct sock_user *user, struct addr *dest_addr, int flags,
 	    pipe_release_writer (pipe);
 	}
 
-      if (err)
-	/* The send failed, so free any resources it would have consumed
-	   (mig gets rid of memory, but we have to do everything else). */
-	{
-	  if (source_addr)
-	    ports_port_deref (source_addr);
-	  while (num_ports-- > 0)
-	    mach_port_deallocate (mach_task_self (), *ports++);
-	}
+      if (err && source_addr)
+	/* The send failed, so drop the reference it would have consumed.
+	   PORTS go with the request.  */
+	ports_port_deref (source_addr);
     }
 
   if (dest_sock)
     sock_deref (dest_sock);
 
+  if (!err && dest_addr)
+    release_addr_right (dest_addr);
   return err;
 }
 

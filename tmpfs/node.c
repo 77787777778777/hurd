@@ -56,7 +56,6 @@ diskfs_alloc_node (struct node *dp, mode_t mode, struct node **npp)
   if (round_page (get_used () + sizeof *dn) / vm_page_size
       > tmpfs_page_limit)
     {
-      pthread_rwlock_unlock (&all_nodes_lock);
       free (dn);
       return ENOSPC;
     }

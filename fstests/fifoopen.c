@@ -148,13 +148,19 @@ gone_reader (void)
       int fd;
 
       start (&writer, O_WRONLY);
-      ms (20);
-      fd = open (node, O_RDONLY | O_NONBLOCK);
-      CHECK (fd >= 0, "round %d: open without blocking: %s", r,
-	     strerror (errno));
-      close (fd);
-      CHECK (finished (&writer, 5000),
-	     "round %d: the writer waits although a reader has been", r);
+      /* On a busy machine the reader may be there before the writer, and
+	 then it does not count.  Try again.  */
+      for (int i = 0; i < 4 && !writer.done; i++)
+	{
+	  ms (20);
+	  fd = open (node, O_RDONLY | O_NONBLOCK);
+	  CHECK (fd >= 0, "round %d: open without blocking: %s", r,
+		 strerror (errno));
+	  close (fd);
+	  finished (&writer, 1000);
+	}
+      CHECK (writer.done,
+	     "round %d: the writer waits although readers have been", r);
       CHECK (writer.fd >= 0, "round %d: open for writing: %s", r,
 	     strerror (writer.error));
       ms (500);			/* The reader's close reaches the server.  */

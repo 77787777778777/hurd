@@ -619,8 +619,8 @@ vm_size_t	max_doubled_size = 4 * 1024 * 1024;	/* 4 meg */
  */
 dp_map_t pager_get_direct_map(dpager_t	pager)
 {
-	dp_map_t	mapptr, emapptr;
-	vm_size_t	size = pager->size;
+	dp_map_t	mapptr;
+	vm_size_t	i, size = pager->size;
 
 	if (pager->map)
 	    return pager->map;
@@ -642,10 +642,9 @@ dp_map_t pager_get_direct_map(dpager_t	pager)
 	    mapptr = (dp_map_t) malloc(alloc_size);
 	    if (!mapptr)
 	      panic("(default pager): failed to allocate memory for mapptr");
-	    for (emapptr = &mapptr[(alloc_size-1) / sizeof(vm_offset_t)];
-		 emapptr >= mapptr;
-		 emapptr--)
-	        emapptr->indirect = init_value;
+	    /* An object which was cut to nothing has no entries.  */
+	    for (i = 0; i < alloc_size / sizeof *mapptr; i++)
+	        mapptr[i].indirect = init_value;
 	}
 	pager->map = mapptr;
         return mapptr;
@@ -1041,7 +1040,7 @@ pager_truncate(dpager_t pager, vm_size_t new_size)	/* in pages */
   if (INDIRECT_PAGEMAP(old_size))
     {
       /* First handle the entire second-levels blocks that are being freed.  */
-      for (i = INDIRECT_PAGEMAP_ENTRIES(new_size);
+      for (i = ROUNDUP_TO_PAGEMAP(new_size) / PAGEMAP_ENTRIES;
 	   i < INDIRECT_PAGEMAP_ENTRIES(old_size);
 	   ++i)
 	{
@@ -1051,10 +1050,12 @@ pager_truncate(dpager_t pager, vm_size_t new_size)	/* in pages */
 	  free ((char *)mapptr);
 	}
 
-      /* Now truncate what's now the final nonempty direct block.  */
-      dealloc_direct (pager->map[(new_size - 1) / PAGEMAP_ENTRIES].indirect,
-		      old_size & (PAGEMAP_ENTRIES - 1),
-		      new_size & (PAGEMAP_ENTRIES - 1));
+      /* Now truncate what's now the final nonempty direct block, unless
+	 the new size ends with a block, then all of that stays.  A block
+	 has PAGEMAP_ENTRIES entries, whatever the old size was.  */
+      if (new_size % PAGEMAP_ENTRIES != 0)
+	dealloc_direct (pager->map[new_size / PAGEMAP_ENTRIES].indirect,
+			PAGEMAP_ENTRIES, new_size % PAGEMAP_ENTRIES);
 
       if (INDIRECT_PAGEMAP (new_size))
 	{

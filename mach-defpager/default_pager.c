@@ -2713,6 +2713,11 @@ seqnos_memory_object_data_return(default_pager_t	ds,
 
 	    int result;
 
+	    /* The object has become smaller since the kernel sent this
+	       page.  It must not come back when the object grows again.  */
+	    if (offset + amount_sent >= ds->dpager.limit)
+		continue;
+
 	    result = default_write(&ds->dpager,
 			      addr + amount_sent,
 			      vm_page_size,

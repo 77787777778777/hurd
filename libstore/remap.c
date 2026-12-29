@@ -316,7 +316,9 @@ store_remap_runs (const struct store_run *runs, size_t num_runs,
 	  ERR (ENOMEM);
     }
 
-  if (xruns_alloced > *num_xruns)
+  /* Without any runs, realloc would free the memory and return a null
+     pointer, as if it had failed.  */
+  if (*num_xruns > 0 && xruns_alloced > *num_xruns)
     {
       void *new_xruns = realloc (*xruns, *num_xruns
 					  * sizeof (struct store_run));

@@ -120,7 +120,6 @@ pager_write_page (struct user_pager_info *upi, vm_offset_t page,
 {
   if (upi == &ub)
     written_b++;
-  vm_deallocate (mach_task_self (), buf, vm_page_size);
   return 0;
 }
 

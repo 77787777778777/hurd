@@ -18,13 +18,14 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c authintr.c filemap.c fullfs.c deadchild.c cutswapped.c storage.c fifoopen.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred authintr filemap fullfs deadchild cutswapped storage fifoopen # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c authintr.c filemap.c fullfs.c deadchild.c cutswapped.c storage.c fifoopen.c parent.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred authintr filemap fullfs deadchild cutswapped storage fifoopen parent # opendisk fdtests
 
 include ../Makeconf
 
 timertest: timertest.o
 fullfs: fullfs.o
+parent: parent.o
 fstests: fstests.o
 rlock: rlock.o
 lostwrite: lostwrite.o

@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c authintr.c filemap.c fullfs.c deadchild.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred authintr filemap fullfs deadchild # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c authintr.c filemap.c fullfs.c deadchild.c cutswapped.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred authintr filemap fullfs deadchild cutswapped # opendisk fdtests
 
 include ../Makeconf
 
@@ -36,6 +36,7 @@ connq: connq.o
 coredump: coredump.o
 shorttrans: shorttrans.o
 filemap: filemap.o
+cutswapped: cutswapped.o
 fdtests: fdtests.o
 orphan: orphan.o
 authintr: authintr.o auth_requestUser.o

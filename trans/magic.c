@@ -190,10 +190,19 @@ magic_open  (struct trivfs_control *cntl,
     {
       /* We consume the reference for DOTDOT.  */
       (*cred)->po->hook = (void *) (uintptr_t) dotdot;
-      struct magic *const m = cntl->hook;
-      m->nusers++;
     }
   return err;
+}
+
+/* Every port to one of our nodes is a user, also those which io_duplicate,
+   io_reauthenticate and io_restrict_auth make.  */
+static error_t
+magic_protid_create (struct trivfs_protid *cred)
+{
+  struct magic *const m = cred->po->cntl->hook;
+
+  m->nusers++;
+  return 0;
 }
 
 static void
@@ -484,6 +493,7 @@ main (int argc, char **argv)
 
   trivfs_getroot_hook = &magic_getroot;
   trivfs_open_hook = &magic_open;
+  trivfs_protid_create_hook = &magic_protid_create;
   trivfs_protid_destroy_hook = &magic_protid_destroy;
   if (m->directory)
     trivfs_peropen_destroy_hook = &magic_peropen_destroy;

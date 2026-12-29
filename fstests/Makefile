@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr # opendisk fdtests
 
 include ../Makeconf
 
@@ -53,3 +53,11 @@ pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
   -Wl,--wrap=_pager_S_memory_object_data_return
 libpager-libsubst = ../libpager/libpager.a
 pagerref.o: memory_object_U.h
+trivfserr: trivfserr.o ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+# The linker can only change the calls of a static library.
+libtrivfs-libsubst = ../libtrivfs/libtrivfs.a
+trivfserr-LDFLAGS = $(foreach f, \
+	mach_port_mod_refs mach_port_allocate mach_port_deallocate \
+	mach_port_destroy ports_create_port iohelp_dup_iouser \
+	iohelp_create_complex_iouser iohelp_reauth file_check_access \
+	io_restrict_auth io_stat file_utimens file_utimes,-Wl,--wrap=$(f))

@@ -46,6 +46,30 @@ diskfs_S_file_get_storage_info (struct protid *cred,
   if (! runs)
     return ENOMEM;
 
+  /* What the file has in memory may not be on the disk yet: the blocks
+     which are given out below would then have what was there before.
+     Write the file out and wait for it, as file_sync does; a block which
+     a page of it needs is allocated on the way.
+
+     The node is not locked while the file is written out: the writeback
+     starts a transaction, and with a journal that may wait for a commit,
+     which waits for the handles of other threads to be closed, and one
+     of those may wait for this node's lock.  Take the handle and the
+     conch as file_sync does, give the node back, and take it again for
+     the blocks below.  A write which comes in meanwhile belongs to a
+     later call of this, and that one writes it out.  */
+  diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
+  pthread_mutex_lock (&node->lock);
+  iohelp_get_conch (&node->conch);
+  pthread_mutex_unlock (&node->lock);
+  diskfs_journal_stop_transaction (txn);
+  err = diskfs_file_update_error (node, 1);
+  if (err)
+    {
+      free (runs);
+      return err;
+    }
+
   pthread_mutex_lock (&node->lock);
 
   /* NUM_FS_BLOCKS counts down the blocks in the file that we've not

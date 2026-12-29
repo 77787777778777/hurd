@@ -109,9 +109,8 @@ diskfs_S_ifsock_getsockaddr (struct protid *cred,
 	mach_port_deallocate (mach_task_self (), sockaddr);
       else
 	{
-	  /* The receive right of the sockaddr holds a reference;
-	     when we get a dead name on that right we drop our
-	     reference. */
+	  /* The sockaddr holds a light reference.  _diskfs_lastref
+	     drops it when the node has been removed. */
           ports_request_dead_name_notification (cred, sockaddr, NULL);
 
 	  np->sockaddr = sockaddr;

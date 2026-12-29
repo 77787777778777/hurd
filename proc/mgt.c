@@ -239,7 +239,7 @@ S_proc_child (struct proc *parentp,
     return EBUSY;
 
   int allocate_exe = 0;
-  if (!childp->exe && parentp->exe)
+  if (!childp->exe && parentp->exe && !childp->p_dead)
     {
       childp->exe = strdup (parentp->exe);
       if (!childp->exe)
@@ -271,16 +271,19 @@ S_proc_child (struct proc *parentp,
 
   /* Process identification.
      Leave p_task and p_pid alone; all the rest comes from the
-     new parent. */
+     new parent.  A dead child has released it already.  */
 
-  if (!--childp->p_login->l_refcnt)
-    free (childp->p_login);
-  childp->p_login = parentp->p_login;
-  childp->p_login->l_refcnt++;
+  if (!childp->p_dead)
+    {
+      if (!--childp->p_login->l_refcnt)
+	free (childp->p_login);
+      childp->p_login = parentp->p_login;
+      childp->p_login->l_refcnt++;
 
-  ids_rele (childp->p_id);
-  ids_ref (parentp->p_id);
-  childp->p_id = parentp->p_id;
+      ids_rele (childp->p_id);
+      ids_ref (parentp->p_id);
+      childp->p_id = parentp->p_id;
+    }
 
   /* Process hierarchy.  Remove from our current location
      and place us under our new parent.  (Parent==init_proc was

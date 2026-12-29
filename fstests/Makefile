@@ -18,8 +18,8 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred # opendisk fdtests
+SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c lostwrite.c shorttrans.c new-task-references.c writebehind.c pagercontrol.c blockedsig.c replyright.c portlife.c nodeerr.c maptrunc.c pagerref.c trivfserr.c peercred.c authintr.c
+targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill lostwrite shorttrans new-task-references writebehind pagercontrol blockedsig replyright portlife nodeerr maptrunc pagerref trivfserr peercred authintr # opendisk fdtests
 
 include ../Makeconf
 
@@ -36,6 +36,8 @@ coredump: coredump.o
 shorttrans: shorttrans.o
 fdtests: fdtests.o
 orphan: orphan.o
+authintr: authintr.o auth_requestUser.o
+authintr.o: auth_request_U.h
 forkkill: forkkill.o
 pipeselect: pipeselect.o
 pipesend: pipesend.o

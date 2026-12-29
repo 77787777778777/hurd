@@ -1638,6 +1638,8 @@ ok:
  * Read data from a default pager.  Addr is the address of a buffer
  * to fill.  Out_addr returns the buffer that contains the data;
  * if it is different from <addr>, it must be deallocated after use.
+ * If deallocate, the block is given up, and precious is set: nobody
+ * but the caller has the data then.
  */
 int
 default_read(dpager_t	ds,
@@ -1647,7 +1649,8 @@ default_read(dpager_t	ds,
 	vm_offset_t		*out_addr,
 				/* returns pointer to data */
 	boolean_t		deallocate,
-	boolean_t		external)
+	boolean_t		external,
+	boolean_t		*precious)
 {
 	union dp_map	block;
 	vm_offset_t	raddr;
@@ -1721,8 +1724,10 @@ ddprintf ("default_read(%lx,%x,%lx,%d)\n",addr,size,offset,block.block.p_index);
 	} while (size != 0);
 
 #if	USE_PRECIOUS
-	if (deallocate)
+	if (deallocate) {
 		pager_release_offset(ds, original_offset);
+		*precious = TRUE;
+	}
 #endif	/*USE_PRECIOUS*/
 
 #ifdef	CHECKSUM
@@ -2491,6 +2496,7 @@ seqnos_memory_object_data_request(default_pager_t	ds,
 	vm_offset_t		addr;
 	unsigned int 		errors;
 	kern_return_t		rc;
+	boolean_t		precious = FALSE;
 	static char		here[] = "%sdata_request";
 
 	if (length != vm_page_size)
@@ -2537,10 +2543,14 @@ ddprintf ("seqnos_memory_object_data_request <%p>: pager_port_unlock: <%p>[s:%d,
 	  rc = default_read(&ds->dpager, dpt->dpt_buffer,
 			    vm_page_size, offset,
 			    &addr, protection_required & VM_PROT_WRITE,
-			    ds->external);
+			    ds->external, &precious);
 
 	switch (rc) {
 	    case PAGER_SUCCESS:
+		/*
+		 * The kernel must not drop a precious page, not even if
+		 * the thread that wanted to change it has ended before.
+		 */
 		if (addr != dpt->dpt_buffer) {
 		    /*
 		     *	Deallocates data buffer
@@ -2549,13 +2559,13 @@ ddprintf ("seqnos_memory_object_data_request <%p>: pager_port_unlock: <%p>[s:%d,
 		        reply_to, offset,
 			addr, vm_page_size, TRUE,
 			VM_PROT_NONE,
-			FALSE, MACH_PORT_NULL);
+			precious, MACH_PORT_NULL);
 		} else {
 		    (void) memory_object_data_supply(
 			reply_to, offset,
 			addr, vm_page_size, FALSE,
 			VM_PROT_NONE,
-			FALSE, MACH_PORT_NULL);
+			precious, MACH_PORT_NULL);
 		}
 		break;
 

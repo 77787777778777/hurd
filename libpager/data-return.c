@@ -144,6 +144,10 @@ _pager_do_write_request (struct pager *p,
      previous write), but the case is relatively infrequent.  */
   /* XXX: Is this still needed?  */
  retry:
+  /* Another request which ran while we waited below may have grown the map,
+     and reallocarray may have moved it: look the entries up where the map is
+     now.  */
+  pm_entries = &p->pagemap[offset / __vm_page_size];
   for (i = 0; i < npages; i++)
     if (pm_entries[i] & PM_PAGINGOUT)
       {
@@ -344,11 +348,14 @@ _pager_do_write_request (struct pager *p,
     pthread_cond_broadcast (&p->wakeup);
 
  notify:
-  /* Keep holding noterm across the notify tail: pm_entries points
-     into the pagemap, freed only after noterm drains.  Allowing
-     termination here would let a free land between this unlock
-     and the per-page error clear below.  The evict callback runs
-     unlocked, as before; noterm is released once, at the end.  */
+  /* Keep holding noterm across the notify tail: the pagemap is freed
+     only after noterm drains, so allowing termination here would let a
+     free land between this unlock and the per-page error clear below.
+     noterm keeps the map from being freed, but it can still move:
+     reallocarray may move it while the interlock is dropped here, so
+     the entries are looked up again under the interlock.  The evict
+     callback runs unlocked, as before; noterm is released once, at
+     the end.  */
   pthread_mutex_unlock (&p->interlock);
 
   for (i = 0; i < npages; i++)
@@ -356,8 +363,6 @@ _pager_do_write_request (struct pager *p,
       assert_backtrace (notified[i] == 0 || notified[i] == 1);
       if (notified[i])
 	{
-	  short *pm_entry = &pm_entries[i];
-
 	  /* Do notify user.  */
 	  pager_notify_evict (p->upi, offset + (i * vm_page_size));
 
@@ -365,6 +370,7 @@ _pager_do_write_request (struct pager *p,
 	     is used only to change association of page, so any
 	     error may no longer be valid.  */
 	  pthread_mutex_lock (&p->interlock);
+	  short *pm_entry = &p->pagemap[offset / __vm_page_size + i];
 	  *pm_entry = SET_PM_ERROR (SET_PM_NEXTERROR (*pm_entry, 0), 0);
 	  pthread_mutex_unlock (&p->interlock);
 	}

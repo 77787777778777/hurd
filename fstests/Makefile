@@ -18,30 +18,17 @@
 dir := fstests
 makemode := utilities
 
-SRCS = fstests.c fdtests.c timertest.c opendisk.c connq.c pipeselect.c coredump.c rlock.c pipesend.c cancelearly.c orphan.c procport.c forkkill.c replyright.c blockedsig.c portlife.c nodeerr.c deadchild.c maptrunc.c storage.c cutswapped.c socknode.c
-targets = timertest fstests connq pipeselect coredump rlock pipesend cancelearly orphan procport forkkill replyright blockedsig portlife nodeerr deadchild maptrunc storage cutswapped socknode # opendisk fdtests
+# Each C file here is a test, except those which MIG makes, so a new one needs
+# no change in this file unless it uses a library.  These two are only built
+# when asked for.
+extra = fdtests opendisk
+SRCS = $(filter-out %User.c %Server.c, $(notdir $(wildcard $(srcdir)/*.c)))
+targets = $(filter-out $(extra), $(SRCS:.c=))
 
 include ../Makeconf
 
-timertest: timertest.o
-fstests: fstests.o
-rlock: rlock.o
-opendisk: opendisk.o
-blockedsig: blockedsig.o
-connq: connq.o
-coredump: coredump.o
-cutswapped: cutswapped.o
-fdtests: fdtests.o
-orphan: orphan.o
-forkkill: forkkill.o
-deadchild: deadchild.o
-pipeselect: pipeselect.o
-pipesend: pipesend.o
-cancelearly: cancelearly.o ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
-procport: procport.o
-replyright: replyright.o
-portlife: portlife.o ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
-nodeerr: nodeerr.o ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
-maptrunc: maptrunc.o
-storage: storage.o
-socknode: socknode.o
+$(SRCS:.c=): %: %.o
+
+cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a

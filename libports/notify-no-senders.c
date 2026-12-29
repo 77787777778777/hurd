@@ -21,6 +21,8 @@
 
 #include "ports.h"
 #include "notify_S.h"
+#include <assert-backtrace.h>
+#include <mach/notify.h>
 
 kern_return_t
 ports_do_mach_notify_no_senders (struct port_info *pi,
@@ -28,6 +30,7 @@ ports_do_mach_notify_no_senders (struct port_info *pi,
 {
   error_t err;
   mach_port_status_t stat;
+  mach_port_t old;
 
   if (!pi)
     return EOPNOTSUPP;
@@ -40,7 +43,26 @@ ports_do_mach_notify_no_senders (struct port_info *pi,
     return err;
 
   if (stat.mps_srights)
-    return EAGAIN;
+    {
+      /* Somebody got a new right before we came here.  The kernel sends one
+	 notification for each request, so ask for the next one.  */
+      pthread_mutex_lock (&_ports_lock);
+      if (pi->flags & PORT_HAS_SENDRIGHTS)
+	{
+	  err = mach_port_request_notification (mach_task_self (),
+						pi->port_right,
+						MACH_NOTIFY_NO_SENDERS,
+						pi->mscount,
+						pi->port_right,
+						MACH_MSG_TYPE_MAKE_SEND_ONCE,
+						&old);
+	  assert_perror_backtrace (err);
+	  if (old != MACH_PORT_NULL)
+	    mach_port_deallocate (mach_task_self (), old);
+	}
+      pthread_mutex_unlock (&_ports_lock);
+      return EAGAIN;
+    }
 
   ports_no_senders (pi, stat.mps_mscount);
   return 0;

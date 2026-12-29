@@ -219,6 +219,34 @@ diskfs_cached_lookup_context (ino_t inum, struct node **npp,
   return err;
 }
 
+/* DP is a locked directory and its entry `..' names inode INUM.  Set *NPP to
+   the node structure of that, gain one user reference and lock the node.
+
+   The lock of a directory comes before those of the directories in it, so DP
+   is unlocked meanwhile if we have to wait.  The reference is gained before
+   that: as long as DP names it, the parent has links.  Later its inode could
+   be about to be freed.  To read it from the disk then, and to release that
+   node, would free it a second time.  */
+error_t
+_diskfs_cached_lookup_parent (struct node *dp, ino_t inum, struct node **npp)
+{
+  unsigned int hard;
+  error_t err;
+
+  if (inum == dp->cache_id)
+    /* The file system is damaged.  */
+    return EIO;
+
+  err = get_node (inum, npp, NULL, &hard);
+  if (!err && hard)
+    {
+      pthread_mutex_unlock (&dp->lock);
+      lock_node (*npp, hard);
+      pthread_mutex_lock (&dp->lock);
+    }
+  return err;
+}
+
 /* Lookup node INUM (which must have a reference already) and return it
    without allocating any new references. */
 struct node *

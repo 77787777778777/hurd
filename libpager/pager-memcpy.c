@@ -73,6 +73,8 @@ pager_fault_log (const char *func, unsigned long addr, unsigned int code,
 
 /* Try to copy *SIZE bytes between the region OTHER points to
    and the region at OFFSET in the pager indicated by PAGER and MEMOBJ.
+   PAGER is null if the pager of MEMOBJ is not in this task, as with the
+   files of a tmpfs.
    If PROT is VM_PROT_READ, copying is from the pager to OTHER;
    if PROT contains VM_PROT_WRITE, copying is from OTHER into the pager.
    *SIZE is always filled in the actual number of bytes successfully copied.
@@ -95,6 +97,11 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
      mapped at offset - pageoff, so bytes copied before a fault are
      sigcode - window - pageoff, not sigcode - window. */
   size_t pageoff = 0;
+  /* What to return when no error is recorded for a page that could not be
+     had.  Without PAGER there never is one, and the default pager does not
+     say why it refuses a page.  When we write, it usually has no room.  */
+  const error_t unknown_error
+    = pager == NULL && (prot & VM_PROT_WRITE) ? ENOSPC : EIO;
 
   error_t do_vm_copy (void)
     {
@@ -146,11 +153,12 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 	      error_t perr = 0;
 	      vm_offset_t page;
 
-	      for (page = offset;
-		   page < offset + window_size && perr == 0;
-		   page += vm_page_size)
-		perr = pager_get_error (pager, page);
-	      err = perr ? perr : EIO;
+	      if (pager != NULL)
+		for (page = offset;
+		     page < offset + window_size && perr == 0;
+		     page += vm_page_size)
+		  perr = pager_get_error (pager, page);
+	      err = perr ? perr : unknown_error;
 	    }
 	  else if (err)
 	    /* Faults in the kernel copy deliver no signal.
@@ -296,7 +304,7 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
 	  || sigcode < (long int) window
 	  || sigcode >= (long int) (window + window_size))
 	{
-	  err = pager_peek_error (pager, offset);
+	  err = pager != NULL ? pager_peek_error (pager, offset) : 0;
 	  if (!err)
 	    {
 	      if (scp->sc_error != EKERN_MEMORY_ERROR)
@@ -319,7 +327,7 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
       if (scp->sc_error == EKERN_MEMORY_ERROR)
 	/* Signal context: pager_peek_error (mark-error.c) may
 	   neither block nor grow the pagemap. */
-	err = pager_peek_error (pager, offset + copied);
+	err = pager != NULL ? pager_peek_error (pager, offset + copied) : 0;
       else
 	{
 	  /* The kernel is not obliged to report EKERN_MEMORY_ERROR for
@@ -336,8 +344,8 @@ pager_memcpy (struct pager *pager, memory_object_t memobj,
       if (err == 0)
 	/* EKERN_MEMORY_ERROR with no pager error recorded (a
 	   concurrent pagein may have cleared it): the access
-	   failed, so EIO, never implied success. */
-	err = EIO;
+	   failed, so an error, never implied success. */
+	err = unknown_error;
 
       n -= copied;
       vm_deallocate (mach_task_self (), window, window_size);

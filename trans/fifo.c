@@ -118,6 +118,11 @@ main (int argc, char **argv)
 
 /* ---------------------------------------------------------------- */
 
+/* How often the fifo has been opened for reading and for writing, protected
+   by ACTIVE_FIFO_LOCK.  An open which waits for its partner looks here too:
+   the partner may have come and gone again before the waiting thread runs.  */
+static unsigned int readers_opened, writers_opened;
+
 static error_t
 open_hook (struct trivfs_peropen *po)
 {
@@ -166,6 +171,7 @@ open_hook (struct trivfs_peropen *po)
 	  if (!err)
 	    {
 	      pipe_add_reader (active_fifo);
+	      readers_opened++;
 	      pthread_cond_broadcast (&active_fifo_changed);
 	      /* We'll unlock ACTIVE_FIFO_LOCK below; the writer code won't
 		 make us block because we've ensured that there's a reader
@@ -174,7 +180,8 @@ open_hook (struct trivfs_peropen *po)
 	      if (wait_for_writer && (!(flags & O_WRITE)))
 		/* Wait until there's a writer.  */
 		{
-		  WAIT (active_fifo->writers, 0);
+		  unsigned int before = writers_opened;
+		  WAIT (active_fifo->writers || writers_opened != before, 0);
 		  if (err)
 		    /* Back out the new pipe creation.  */
 		    {
@@ -194,17 +201,25 @@ open_hook (struct trivfs_peropen *po)
 	{
 	  if (wait_for_reader)
 	    /* Wait until there's a fifo to write to.  */
-	    WAIT (active_fifo && active_fifo->readers, ENXIO);
+	    {
+	      unsigned int before = readers_opened;
+	      WAIT ((active_fifo && active_fifo->readers)
+		    || readers_opened != before, ENXIO);
+	    }
 	  if (!err && active_fifo == NULL)
 	    /* No other readers, and indeed, no fifo; make one.  */
 	    {
 	      err = pipe_create (fifo_pipe_class, &active_fifo);
-	      if (!err)
+	      /* With WAIT_FOR_READER we only get here if the reader has
+		 gone again: writing is then a broken pipe until another one
+		 comes.  */
+	      if (!err && !wait_for_reader)
 		active_fifo->flags &= ~PIPE_BROKEN;
 	    }
 	  if (!err)
 	    {
 	      pipe_add_writer (active_fifo);
+	      writers_opened++;
 	      pthread_cond_broadcast (&active_fifo_changed);
 	    }
 	}
@@ -231,8 +246,12 @@ close_hook (struct trivfs_peropen *po)
   was_active = (active_fifo == pipe);
 
   if (was_active)
-    /* See if PIPE should cease to be the user-visible face of this fifo.  */
-    detach = ((flags & O_READ) && pipe->readers == 1);
+    /* See if PIPE should cease to be the user-visible face of this fifo:
+       with its last reader, or when it is freed because a writer was its
+       last user.  */
+    detach = ((flags & O_READ)
+	      ? pipe->readers == 1
+	      : pipe->readers == 0 && pipe->writers == 1);
   else
     /* Let others have their fun.  */
     pthread_mutex_unlock (&active_fifo_lock);

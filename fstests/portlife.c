@@ -19,7 +19,9 @@
 
 /* A server thread answers each request with the number of the object that
    the port stands for.  Objects are made, asked and dropped, in several
-   ways, and the clean routine of each must run exactly once.
+   ways, and the clean routine of each must run exactly once.  In one case
+   the last sender of a port goes, and there is a new one before the server
+   looks at the notification.
 
    The last case drops the only send right while the request is on its way,
    and then makes another object of the same size.  The request must be
@@ -42,6 +44,7 @@
 #define HELD_ID 987701
 
 #define ROUNDS 100
+#define RENEWED_ROUNDS 4
 #define HELD_ROUNDS 3
 #define OBJECTS 1000
 /* Numbers start here, so that none of them looks like success.  */
@@ -65,12 +68,54 @@ static int made;
 static int cleaned[OBJECTS];
 static int failed;
 
+/* The next notification for the port of this object waits in the server
+   until the test lets it go on.  */
+static struct object *renewing;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static enum { IDLE, HELD, GO, HANDLED } stage;
+
 static void
 clean (void *p)
 {
   struct object *o = p;
 
   __atomic_add_fetch (&cleaned[o->number - BASE], 1, __ATOMIC_RELAXED);
+}
+
+static void
+set_stage (int new)
+{
+  pthread_mutex_lock (&lock);
+  stage = new;
+  pthread_cond_broadcast (&changed);
+  pthread_mutex_unlock (&lock);
+}
+
+static void
+wait_stage (int which)
+{
+  pthread_mutex_lock (&lock);
+  while (stage != which)
+    pthread_cond_wait (&changed, &lock);
+  pthread_mutex_unlock (&lock);
+}
+
+static int
+notify (mach_msg_header_t *in, mach_msg_header_t *out)
+{
+  struct object *o = (struct object *) in->msgh_protected_payload;
+  int ok;
+
+  if (! __atomic_compare_exchange_n (&renewing, &o, NULL, 0, __ATOMIC_SEQ_CST,
+				     __ATOMIC_SEQ_CST))
+    return ports_notify_server (in, out);
+
+  set_stage (HELD);
+  wait_stage (GO);
+  ok = ports_notify_server (in, out);
+  set_stage (HANDLED);
+  return ok;
 }
 
 static int
@@ -80,7 +125,7 @@ demuxer (mach_msg_header_t *in, mach_msg_header_t *out)
   struct object *o;
 
   if (in->msgh_id != REQUEST_ID && in->msgh_id != HELD_ID)
-    return ports_notify_server (in, out);
+    return notify (in, out);
 
   o = ports_lookup_payload (bucket, in->msgh_protected_payload, class);
   if (o)
@@ -266,6 +311,13 @@ transferred (int i)
   return ok;
 }
 
+static void
+insert (mach_port_t receive)
+{
+  check (mach_port_insert_right (mach_task_self (), receive, receive,
+				 MACH_MSG_TYPE_MAKE_SEND), "insert");
+}
+
 /* In every other round the right has a sender when it is imported.  */
 static int
 imported (int i)
@@ -277,8 +329,7 @@ imported (int i)
   check (mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
 			     &receive), "mach_port_allocate");
   if (i % 2)
-    check (mach_port_insert_right (mach_task_self (), receive, receive,
-				   MACH_MSG_TYPE_MAKE_SEND), "insert");
+    insert (receive);
   check (ports_import_port (class, bucket, receive, sizeof *o, &o),
 	 "ports_import_port");
   o->number = number;
@@ -287,6 +338,56 @@ imported (int i)
   ok = ask (port) == number;
   release (port);
   return ok;
+}
+
+/* The port gets a new sender after the last one has gone and before the
+   server looks at the notification.  In every other round it is imported, and
+   the kernel has not counted its sender: that is so for a right which comes
+   in a message.  */
+static int
+renewed (int i)
+{
+  struct object *o;
+  mach_port_t port;
+  int number, waited, ok;
+
+  if (i % 2)
+    {
+      check (mach_port_allocate (mach_task_self (), MACH_PORT_RIGHT_RECEIVE,
+				 &port), "mach_port_allocate");
+      insert (port);
+      check (mach_port_set_mscount (mach_task_self (), port, 0),
+	     "mach_port_set_mscount");
+      check (ports_import_port (class, bucket, port, sizeof *o, &o),
+	     "ports_import_port");
+      o->number = BASE + made++;
+    }
+  else
+    {
+      o = make ();
+      port = right (o);
+    }
+  number = o->number;
+
+  set_stage (IDLE);
+  __atomic_store_n (&renewing, o, __ATOMIC_SEQ_CST);
+  release (port);
+  wait_stage (HELD);
+  if (i % 2)
+    insert (port);
+  else
+    port = right (o);
+  ports_port_deref (o);
+  set_stage (GO);
+  wait_stage (HANDLED);
+
+  ok = ask (port) == number;
+  release (port);
+  for (waited = 0; waited < LIMIT && ! cleaned[number - BASE]; waited += 10)
+    usleep (10 * 1000);
+  if (! cleaned[number - BASE])
+    printf ("object %d is still there\n", number);
+  return ok && cleaned[number - BASE];
 }
 
 static int
@@ -352,6 +453,10 @@ main (void)
 	printf ("%d of %d requests not answered as expected\n", wrong, ROUNDS);
       result (cases[c].name, ! wrong);
     }
+
+  for (wrong = 0, i = 0; i < RENEWED_ROUNDS; i++)
+    wrong += ! renewed (i);
+  result ("a new sender before the notification about the last one", ! wrong);
 
   for (wrong = 0, i = 0; i < HELD_ROUNDS; i++)
     wrong += ! held ();

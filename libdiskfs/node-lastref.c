@@ -36,6 +36,11 @@ _diskfs_lastref (struct node *np)
 	{
 	  mach_port_deallocate (mach_task_self (), np->sockaddr);
 	  np->sockaddr = MACH_PORT_NULL;
+
+	  /* The address had a light reference to the node, see
+	     diskfs_S_ifsock_getsockaddr.  It is not the last one: we hold
+	     one ourselves.  */
+	  refcounts_deref_weak (&np->refcounts, NULL);
 	}
 
       /* There are no links.  If there are soft references that

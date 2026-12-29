@@ -23,7 +23,10 @@
 
    short-writer    a writer opens, writes and closes; the reader has the data
    gone-reader     a writer waits; a reader opens without blocking and closes
-   last-writer     with --noblock, writers come and go without a reader  */
+   last-writer     with --noblock, writers come and go without a reader
+   killed-reader   two readers wait, one is killed; the other has the data
+   open-reader     a reader has the fifo open, another one waits and is killed;
+		   a writer still finds the first  */
 
 #include <errno.h>
 #include <error.h>
@@ -190,6 +193,107 @@ last_writer (void)
     }
 }
 
+/* A process which reads from the fifo up to the end of the file.  Its status
+   is 10 and the number of bytes.  */
+static pid_t
+reader_process (void)
+{
+  pid_t pid = fork ();
+
+  if (pid == 0)
+    {
+      int bytes = 0, fd = open (node, O_RDONLY);
+      ssize_t n;
+      char c;
+
+      CHECK (fd >= 0, "a reader: open: %s", strerror (errno));
+      while ((n = read (fd, &c, 1)) > 0)
+	bytes++;
+      CHECK (n == 0, "a reader: read: %s", strerror (errno));
+      exit (10 + bytes);
+    }
+  CHECK (pid > 0, "fork: %s", strerror (errno));
+  return pid;
+}
+
+static int
+ended (pid_t pid, int *status, int limit_ms)
+{
+  for (; limit_ms > 0; limit_ms--)
+    {
+      if (waitpid (pid, status, WNOHANG) == pid)
+	return 1;
+      ms (1);
+    }
+  return 0;
+}
+
+static void
+killed_reader (void)
+{
+  for (int r = 1; r <= rounds; r++)
+    {
+      pid_t first, second;
+      int status, w;
+
+      first = reader_process ();
+      ms (100);
+      second = reader_process ();
+      ms (100);
+      kill (first, SIGTERM);
+      CHECK (ended (first, &status, 10000),
+	     "round %d: the file system does not pass the signal on", r);
+      CHECK (WIFSIGNALED (status), "round %d: the first reader did not wait",
+	     r);
+      ms (100);
+      w = open (node, O_WRONLY);
+      CHECK (w >= 0, "round %d: open for writing: %s", r, strerror (errno));
+      CHECK (write (w, "x", 1) == 1, "round %d: write: %s", r,
+	     strerror (errno));
+      close (w);
+      CHECK (ended (second, &status, 5000), "round %d: the second reader waits",
+	     r);
+      CHECK (status == W_EXITCODE (11, 0),
+	     "round %d: the second reader has no data, status %#x", r, status);
+    }
+}
+
+/* The fifo still belongs to the reader which has it open.  */
+static void
+open_reader (void)
+{
+  for (int r = 1; r <= rounds; r++)
+    {
+      struct job writer;
+      int reader, status;
+      pid_t waiting;
+      char c = 0;
+
+      reader = open (node, O_RDONLY | O_NONBLOCK);
+      CHECK (reader >= 0, "round %d: open without blocking: %s", r,
+	     strerror (errno));
+      waiting = reader_process ();
+      ms (100);
+      kill (waiting, SIGTERM);
+      CHECK (ended (waiting, &status, 10000),
+	     "round %d: the file system does not pass the signal on", r);
+      CHECK (WIFSIGNALED (status), "round %d: the second reader did not wait",
+	     r);
+      ms (100);
+      start (&writer, O_WRONLY);
+      CHECK (finished (&writer, 5000),
+	     "round %d: the writer waits although a reader is there", r);
+      CHECK (writer.fd >= 0, "round %d: open for writing: %s", r,
+	     strerror (writer.error));
+      CHECK (write (writer.fd, "x", 1) == 1, "round %d: write: %s", r,
+	     strerror (errno));
+      CHECK (read (reader, &c, 1) == 1 && c == 'x', "round %d: no data", r);
+      close (writer.fd);
+      close (reader);
+      ms (20);
+    }
+}
+
 static int
 settrans (const char *server, const char *option, int go_away)
 {
@@ -217,6 +321,8 @@ static const struct
     { "short-writer", NULL, short_writer, 200 },
     { "gone-reader", NULL, gone_reader, 5 },
     { "last-writer", "--noblock", last_writer, 10 },
+    { "killed-reader", NULL, killed_reader, 5 },
+    { "open-reader", NULL, open_reader, 5 },
   };
 
 int

@@ -658,20 +658,39 @@ diskfs_S_file_get_storage_info (struct protid *cred,
 				mach_msg_type_number_t *num_offsets,
 				data_t *data, mach_msg_type_number_t *data_len)
 {
-  mach_port_t memobj = diskfs_get_filemap (cred->po->np, VM_PROT_ALL);
+  error_t err = 0;
+  struct node *np;
+  mach_port_t memobj;
+  off_t size;
+
+  if (!cred)
+    return EOPNOTSUPP;
+
+  np = cred->po->np;
+  pthread_mutex_lock (&np->lock);
+  memobj = diskfs_get_filemap (np, VM_PROT_ALL);
   if (memobj == MACH_PORT_NULL)
-    return errno;
+    err = errno;
+  size = np->dn_stat.st_size;
+  pthread_mutex_unlock (&np->lock);
+  if (err)
+    return err;
+
+  if ((cred->po->openstat & O_RDWR) != O_RDWR)
+    {
+      mach_port_deallocate (mach_task_self (), memobj);
+      memobj = MACH_PORT_NULL;
+    }
 
   assert_backtrace (*num_ports >= 1);	/* mig always gives us some */
   *num_ports = 1;
   *ports_type = MACH_MSG_TYPE_MOVE_SEND;
-  (*ports)[0]
-    = (cred->po->openstat & O_RDWR) == O_RDWR ? memobj : MACH_PORT_NULL;
+  (*ports)[0] = memobj;
 
   assert_backtrace (*num_offsets >= 2);	/* mig always gives us some */
   *num_offsets = 2;
   (*offsets)[0] = 0;
-  (*offsets)[1] = cred->po->np->dn_stat.st_size;
+  (*offsets)[1] = size;
 
   assert_backtrace (*num_ints >= 6);	/* mig always gives us some */
   *num_ints = 6;

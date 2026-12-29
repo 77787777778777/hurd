@@ -32,3 +32,6 @@ $(SRCS:.c=): %: %.o
 cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+pagergrow: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+libpager-libsubst = ../libpager/libpager.a
+pagergrow.o: memory_object_U.h

@@ -75,9 +75,11 @@ diskfs_free_node (struct node *np, mode_t mode)
     case DT_REG:
       if (np->dn->u.reg.memobj != MACH_PORT_NULL) {
 	/* Mappings of the file keep the memory object alive (see
-	   diskfs_truncate); only tmpfs's own references go here.  */
-	vm_deallocate (mach_task_self (), np->dn->u.reg.memref, 4096);
+	   diskfs_truncate); only tmpfs's own references go here.  The
+	   mapping goes last: when the kernel gives the object up, it has to
+	   save the pages if somebody else has a right to it.  */
 	mach_port_deallocate (mach_task_self (), np->dn->u.reg.memobj);
+	vm_deallocate (mach_task_self (), np->dn->u.reg.memref, 4096);
       }	
       break;
     case DT_DIR:

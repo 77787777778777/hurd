@@ -305,6 +305,14 @@ extern int diskfs_shortcut_fifo;
    filesystem format supports shortcutting ifsock translation. */
 extern int diskfs_shortcut_ifsock;
 
+/* The user may define this variable, otherwise it is 1.  If it is zero, `..'
+   is not kept in the cache of names, and diskfs_lookup_hard is called for it
+   each time.  For `..' the cache calls diskfs_cached_lookup with the
+   directory unlocked, and the parent can be removed before that.  So this
+   has to be zero if diskfs_cached_lookup cannot be called for a node which
+   is gone.  */
+extern int diskfs_cache_dotdot;
+
 /* The user may define this variable, otherwise it has a default value of 30.
    diskfs_set_sync_interval is called with this value when the first diskfs
    thread is started up (in diskfs_spawn_first_thread).   */

@@ -4493,6 +4493,15 @@ supports shortcutting character device node, block device node, FIFO, or
 Unix-domain socket translation, respectively.
 @end deftypevar
 
+@deftypevar int diskfs_cache_dotdot
+If this is zero, @file{..} is not kept in the cache of names, and
+@code{diskfs_lookup_hard} is called for it each time.  For @file{..} the
+cache calls @code{diskfs_cached_lookup} with the directory unlocked, and the
+parent can be removed before that.  So this has to be zero if
+@code{diskfs_cached_lookup} cannot be called for a node which is gone.  The
+default is 1.
+@end deftypevar
+
 @deftypevar int diskfs_default_sync_interval
 @code{diskfs_set_sync_interval} is called with this value when the first
 diskfs thread is started up (in @code{diskfs_spawn_first_thread}).  This

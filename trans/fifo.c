@@ -183,10 +183,13 @@ open_hook (struct trivfs_peropen *po)
 		  unsigned int before = writers_opened;
 		  WAIT (active_fifo->writers || writers_opened != before, 0);
 		  if (err)
-		    /* Back out the new pipe creation.  */
+		    /* Back out.  Other readers may use this fifo too, so it
+		       goes only with the last one.  */
 		    {
-		      pipe_remove_reader (active_fifo);
-		      active_fifo = NULL;
+		      struct pipe *pipe = active_fifo;
+		      if (pipe->readers == 1)
+			active_fifo = NULL;
+		      pipe_remove_reader (pipe);
 		      pthread_cond_broadcast (&active_fifo_changed);
 		    }
 		}

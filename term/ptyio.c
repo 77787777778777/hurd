@@ -54,6 +54,11 @@ static int ptyopen = 0;
 
 static int nptyperopens = 0;
 
+/* Owner, group and mode of the slave before the master was opened.  */
+static uid_t saved_owner;
+static gid_t saved_group;
+static mode_t saved_mode;
+
 
 static error_t
 ptyio_init (void)
@@ -87,6 +92,18 @@ pty_open_hook (struct trivfs_control *cntl,
   control_byte = 0;
   pktnostop = 0;
 
+  /* The slave belongs to the user who opens the master, as on other
+     systems, and nobody else can open it until grantpt.  So grantpt needs
+     no privileges.  */
+  saved_owner = term_owner;
+  saved_group = term_group;
+  saved_mode = term_mode;
+  if (user->uids->num > 0)
+    {
+      term_owner = user->uids->ids[0];
+      term_mode = (term_mode & ~ACCESSPERMS) | S_IRUSR | S_IWUSR;
+    }
+
   pthread_mutex_unlock (&global_lock);
 
   return 0;
@@ -118,6 +135,9 @@ pty_po_destroy_hook (struct trivfs_peropen *po)
   if (!nptyperopens)
     {
       ptyopen = 0;
+      term_owner = saved_owner;
+      term_group = saved_group;
+      term_mode = saved_mode;
       report_carrier_off ();
     }
   pthread_mutex_unlock (&global_lock);

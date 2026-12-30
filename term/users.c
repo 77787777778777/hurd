@@ -285,6 +285,10 @@ drop_peropen (void)
   if (nperopens || !(termflags & TTY_OPEN))
     return;
 
+  /* Nobody has the terminal for themselves any more, not even while the
+     output is drained, which unlocks global_lock.  */
+  termflags &= ~EXCL_USE;
+
   /* Empty queues */
   clear_queue (inputq);
   clear_queue (rawq);

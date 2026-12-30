@@ -267,7 +267,13 @@ try_lookup (struct protid *dircred,
 				   &cookie,
 				   dirport,
 				   dircred->user,
-				   lastcomp ? flags : 0,
+				   /* The translator is opened once more for the
+				      slash of "foo/".  Do not ask for I/O
+				      before: a fifo would wait for its other
+				      side, although it is no directory.  */
+				   ! lastcomp ? 0
+				   : mustbedir ? flags & ~(O_READ|O_WRITE|O_EXEC)
+				   : flags,
 				   ((np->dn_stat.st_mode & S_IPTRANS)
 				    ? _diskfs_translator_callback1
 				    : fshelp_short_circuited_callback1),

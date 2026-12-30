@@ -262,6 +262,13 @@ try_lookup (struct protid *dircred,
 	    .modep = &np->dn_stat.st_mode,
 	    .next = dircred->po,
 	  };
+
+	  /* The translator can take as long as it likes to answer, and a
+	     commit waits for every open transaction: leave ours first.
+	     This call has changed nothing yet, since a node which it has
+	     made has no translator.  */
+	  diskfs_journal_stop_transaction (txn);
+
 	  err = fshelp_fetch_root (&np->transbox,
 				   &cookie,
 				   dirport,
@@ -272,6 +279,11 @@ try_lookup (struct protid *dircred,
 				    : fshelp_short_circuited_callback1),
 				   _diskfs_translator_callback2,
 				   do_retry, retry_name, retry_port);
+
+	  /* A transaction is opened before a node is locked.  */
+	  pthread_mutex_unlock (&np->lock);
+	  txn = diskfs_journal_start_transaction ();
+	  pthread_mutex_lock (&np->lock);
 
 	  /* fetch_root copies DIRPORT for success, so we always should
 	     deallocate our send right.  */

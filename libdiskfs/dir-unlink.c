@@ -81,13 +81,16 @@ diskfs_S_dir_unlink (struct protid *dircred,
     diskfs_nput (np);
   pthread_mutex_unlock (&dnp->lock);
 
+  diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
+
+  /* The translator can take as long as it likes to answer, and a commit
+     waits for every open transaction: ours has ended here.  */
   if (control)
     {
       fsys_goaway (control, FSYS_GOAWAY_UNLINK);
       mach_port_deallocate (mach_task_self (), control);
     }
 
-  diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
   return 0;
 
  drop_dirstat:

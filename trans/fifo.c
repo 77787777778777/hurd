@@ -52,6 +52,11 @@ struct pipe *active_fifo = NULL;
 pthread_mutex_t active_fifo_lock;
 /* Signal this when ACTIVE_FIFO may have changed.  */
 pthread_cond_t active_fifo_changed;
+
+/* How many have this fifo open, and whether its node has been removed.  Then
+   nobody can open it again, and nobody tells us again to go away, so we do
+   that when the last one closes it.  Both are locked by ACTIVE_FIFO_LOCK.  */
+static int opens, unlinked;
 
 const char *argp_program_version = STANDARD_HURD_VERSION (fifo);
 
@@ -124,10 +129,11 @@ open_hook (struct trivfs_peropen *po)
   error_t err = 0;
   int flags = po->openmodes;
 
+  pthread_mutex_lock (&active_fifo_lock);
+  opens++;
+
   if (flags & (O_READ | O_WRITE))
     {
-      pthread_mutex_lock (&active_fifo_lock);
-
 /* Wait until the active fifo has changed so that CONDITION is true.  */
 #define WAIT(condition, noblock_err)					      \
   while (!err && !(condition))						      \
@@ -210,9 +216,11 @@ open_hook (struct trivfs_peropen *po)
 	}
 
       po->hook = active_fifo;
-
-      pthread_mutex_unlock (&active_fifo_lock);
     }
+
+  if (err)
+    opens--;
+  pthread_mutex_unlock (&active_fifo_lock);
 
   return err;
 }
@@ -224,10 +232,16 @@ close_hook (struct trivfs_peropen *po)
   int flags = po->openmodes;
   struct pipe *pipe = po->hook;
 
-  if (!pipe)
-    return;
-
   pthread_mutex_lock (&active_fifo_lock);
+  if (--opens == 0 && unlinked)
+    exit (0);
+
+  if (!pipe)
+    {
+      pthread_mutex_unlock (&active_fifo_lock);
+      return;
+    }
+
   was_active = (active_fifo == pipe);
 
   if (was_active)
@@ -304,6 +318,17 @@ trivfs_goaway (struct trivfs_control *cntl, int flags)
     {
       ports_enable_class (cntl->protid_class);
       ports_resume_bucket_rpcs (bucket);
+
+      if (flags & FSYS_GOAWAY_UNLINK)
+	{
+	  pthread_mutex_lock (&active_fifo_lock);
+	  unlinked = 1;
+	  if (opens == 0)
+	    /* The last one has closed it meanwhile.  */
+	    exit (0);
+	  pthread_mutex_unlock (&active_fifo_lock);
+	}
+
       return EBUSY;
     }
 

@@ -20,6 +20,7 @@
 #include "diskfs.h"
 #include "priv.h"
 #include "fs_S.h"
+#include <hurd/fsys.h>
 #include <string.h>
 
 /* To avoid races in checkpath, and to prevent a directory from being
@@ -27,13 +28,15 @@
    directores with this lock */
 static pthread_mutex_t renamedirlock = PTHREAD_MUTEX_INITIALIZER;
 
-/* One try of dir_rename; see diskfs_retry_enospc.  */
+/* One try of dir_rename; see diskfs_retry_enospc.  If the last name of a
+   file with a translator is taken away, store the control port of that in
+   *CONTROL.  */
 static error_t
 try_rename (struct protid *fromcred,
 	    const_string_t fromname,
 	    struct protid *tocred,
 	    const_string_t toname,
-	    int excl)
+	    int excl, mach_port_t *control)
 {
   struct node *fdp, *tdp, *fnp, *tnp, *tmpnp;
   error_t err;
@@ -186,7 +189,10 @@ try_rename (struct protid *fromcred,
 	{
 	  tnp->dn_stat.st_nlink--;
 	  if (tnp->dn_stat.st_nlink == 0)
-	    diskfs_orphan_add (tnp);
+	    {
+	      diskfs_orphan_add (tnp);
+	      fshelp_fetch_control (&tnp->transbox, control);
+	    }
 	  tnp->dn_set_ctime = 1;
 	  diskfs_node_update (tnp, diskfs_synchronous);
 	}
@@ -274,6 +280,18 @@ diskfs_S_dir_rename (struct protid *fromcred,
 		     const_string_t toname,
 		     int excl)
 {
-  return diskfs_retry_enospc (try_rename (fromcred, fromname, tocred, toname,
-					  excl));
+  mach_port_t control = MACH_PORT_NULL;
+  error_t err = diskfs_retry_enospc (try_rename (fromcred, fromname, tocred,
+						 toname, excl, &control));
+
+  /* Tell the translator of the file that is gone, as dir_unlink does.  It
+     can take as long as it likes to answer, so no lock may be held here, and
+     no transaction be open.  */
+  if (control != MACH_PORT_NULL)
+    {
+      fsys_goaway (control, FSYS_GOAWAY_UNLINK);
+      mach_port_deallocate (mach_task_self (), control);
+    }
+
+  return err;
 }

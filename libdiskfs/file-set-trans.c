@@ -38,6 +38,9 @@ try_set_translator (struct protid *cred,
   error_t ret_val;
   diskfs_transaction_t *txn;
   mach_port_t control = MACH_PORT_NULL;
+  /* The active translator came from the request; its control port is the
+     server's to keep only if the request succeeds.  */
+  int active_set = 0;
 
   if (!cred)
     return EOPNOTSUPP;
@@ -58,22 +61,14 @@ try_set_translator (struct protid *cred,
 
   err = fshelp_isowner (&np->dn_stat, cred->user);
   if (err)
-    {
-      pthread_mutex_unlock (&np->lock);
-      diskfs_journal_stop_transaction (txn);
-      return err;
-    }
+    goto fail;
 
   if ((active_flags & FS_TRANS_SET)
       && ! (active_flags & FS_TRANS_ORPHAN))
     {
       err = fshelp_fetch_control (&np->transbox, &control);
       if (err)
-	{
-	  pthread_mutex_unlock (&np->lock);
-	  diskfs_journal_stop_transaction (txn);
-	  return err;
-	}
+	goto fail;
 
       if ((control != MACH_PORT_NULL) && ((active_flags & FS_TRANS_EXCL) == 0))
 	{
@@ -98,9 +93,8 @@ try_set_translator (struct protid *cred,
       && (passive_flags & FS_TRANS_EXCL)
       && (np->dn_stat.st_mode & S_IPTRANS))
     {
-      pthread_mutex_unlock (&np->lock);
-      diskfs_journal_stop_transaction (txn);
-      return EBUSY;
+      err = EBUSY;
+      goto fail;
     }
 
   if (active_flags & FS_TRANS_SET)
@@ -108,11 +102,8 @@ try_set_translator (struct protid *cred,
       err = fshelp_set_active (&np->transbox, active,
 				 active_flags & FS_TRANS_EXCL);
       if (err)
-	{
-	  pthread_mutex_unlock (&np->lock);
-	  diskfs_journal_stop_transaction (txn);
-	  return err;
-	}
+	goto fail;
+      active_set = 1;
     }
 
   /* Set passive translator */
@@ -142,9 +133,8 @@ try_set_translator (struct protid *cred,
 		     changes, the links will be lost.  Perhaps it might be
 		     allowed for empty directories, but that's too much of a
 		     pain.  */
-		  pthread_mutex_unlock (&np->lock);
-		  diskfs_journal_stop_transaction (txn);
-		  return EISDIR;
+		  err = EISDIR;
+		  goto fail;
 		}
 	      if (newmode == S_IFBLK || newmode == S_IFCHR)
 		{
@@ -156,56 +146,41 @@ try_set_translator (struct protid *cred,
 		  arg = passive + strlen (passive) + 1;
 		  if (arg >= passive + passivelen)
 		    {
-		      pthread_mutex_unlock (&np->lock);
-		      diskfs_journal_stop_transaction (txn);
-		      return EINVAL;
+		      err = EINVAL;
+		      goto fail;
 		    }
 		  major = strtol (arg, 0, 0);
 
 		  arg = arg + strlen (arg) + 1;
 		  if (arg >= passive + passivelen)
 		    {
-		      pthread_mutex_unlock (&np->lock);
-		      diskfs_journal_stop_transaction (txn);
-		      return EINVAL;
+		      err = EINVAL;
+		      goto fail;
 		    }
 		  minor = strtol (arg, 0, 0);
 
 		  err = diskfs_validate_rdev_change (np,
 						       gnu_dev_makedev (major, minor));
 		  if (err)
-		    {
-		      pthread_mutex_unlock (&np->lock);
-		      diskfs_journal_stop_transaction (txn);
-		      return err;
-		    }
+		    goto fail;
 		  np->dn_stat.st_rdev = gnu_dev_makedev (major, minor);
 		}
 
 	      err = diskfs_truncate (np, 0);
 	      if (err)
-		{
-		  pthread_mutex_unlock (&np->lock);
-		  diskfs_journal_stop_transaction (txn);
-		  return err;
-		}
+		goto fail;
 
 	      err = diskfs_set_translator (np, NULL, 0, cred);
 	      if (err)
-		{
-		  pthread_mutex_unlock (&np->lock);
-		  diskfs_journal_stop_transaction (txn);
-		  return err;
-		}
+		goto fail;
 
 	      if (newmode == S_IFLNK)
 		{
 		  const char *arg = passive + strlen (passive) + 1;
 		  if (arg >= passive + passivelen)
 		    {
-		      pthread_mutex_unlock (&np->lock);
-		      diskfs_journal_stop_transaction (txn);
-		      return EINVAL;
+		      err = EINVAL;
+		      goto fail;
 		    }
 
 		  if (diskfs_create_symlink_hook)
@@ -216,11 +191,7 @@ try_set_translator (struct protid *cred,
 		    err = diskfs_node_rdwr (np, (char*) arg, 0, strlen (arg),
 					      1, cred, 0);
 		  if (err)
-		    {
-		      pthread_mutex_unlock (&np->lock);
-		      diskfs_journal_stop_transaction (txn);
-		      return err;
-		    }
+		    goto fail;
 		}
 	      newmode = (np->dn_stat.st_mode & ~S_IFMT) | newmode;
 	      err = diskfs_validate_mode_change (np, newmode);
@@ -229,25 +200,59 @@ try_set_translator (struct protid *cred,
 		  np->dn_stat.st_mode = newmode;
 		  diskfs_node_update (np, diskfs_synchronous);
 		}
+	      if (err)
+		goto fail;
 	      pthread_mutex_unlock (&np->lock);
-	      ret_val = err;
-	      goto out;
+	      diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
+	      return 0;
 	    }
 	}
       err = diskfs_set_translator (np, passive, passivelen, cred);
+      if (err)
+	goto fail;
     }
 
   pthread_mutex_unlock (&np->lock);
 
-  if (! err && cred->po->path && active_flags & FS_TRANS_SET)
+  if (cred->po->path && active_flags & FS_TRANS_SET)
     ret_val = fshelp_set_active_translator (cred->pi.bucket->notify_port,
 					    cred->po->path, &np->transbox);
   else
-    ret_val = err;
-out:
-  diskfs_journal_end_transaction (txn, !err, diskfs_synchronous);
+    ret_val = 0;
 
+  if (ret_val)
+    {
+      /* The call failed after the active translator was stored, and the
+	 message loop destroys the request with all its rights: the active
+	 port too.  Take it out of the transbox if it is still there.  If
+	 another request has replaced the translator meanwhile, that one
+	 has given our right back already; the message loop must not give
+	 it back a second time, so that case is success.  */
+      pthread_mutex_lock (&np->lock);
+      if (np->transbox.active == active)
+	{
+	  np->transbox.active = MACH_PORT_NULL;
+	  pthread_mutex_unlock (&np->lock);
+	}
+      else
+	{
+	  pthread_mutex_unlock (&np->lock);
+	  ret_val = 0;
+	}
+    }
+
+  diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
   return ret_val;
+
+ fail:
+  /* The call fails, and the message loop destroys the message with all
+     its rights.  The control port of the active translator stays with the
+     request; the transbox must not keep its name.  */
+  if (active_set)
+    np->transbox.active = MACH_PORT_NULL;
+  pthread_mutex_unlock (&np->lock);
+  diskfs_journal_stop_transaction (txn);
+  return err;
 }
 
 /* Implement file_set_translator as described in <hurd/fs.defs>. */

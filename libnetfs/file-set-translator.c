@@ -35,6 +35,9 @@ netfs_S_file_set_translator (struct protid *user,
   struct node *np;
   error_t err = 0;
   mach_port_t control;
+  /* The active translator came from the request; its control port is the
+     server's to keep only if the request succeeds.  */
+  int active_set = 0;
 
   if (!user)
     return EOPNOTSUPP;
@@ -92,6 +95,7 @@ netfs_S_file_set_translator (struct protid *user,
 			       active_flags & FS_TRANS_EXCL);
       if (err)
 	goto out;
+      active_set = 1;
     }
 
   if (passive_flags & FS_TRANS_SET)
@@ -126,8 +130,8 @@ netfs_S_file_set_translator (struct protid *user,
 	  assert_backtrace (arg <= passive + passivelen);
 	  if (arg == passive + passivelen)
 	    {
-	      pthread_mutex_unlock (&np->lock);
-	      return EINVAL;
+	      err = EINVAL;
+	      goto out;
 	    }
 	  major = strtol (arg, 0, 0);
 
@@ -135,8 +139,8 @@ netfs_S_file_set_translator (struct protid *user,
 	  assert_backtrace (arg < passive + passivelen);
 	  if (arg == passive + passivelen)
 	    {
-	      pthread_mutex_unlock (&np->lock);
-	      return EINVAL;
+	      err = EINVAL;
+	      goto out;
 	    }
 	  minor = strtol (arg, 0, 0);
 
@@ -151,8 +155,8 @@ netfs_S_file_set_translator (struct protid *user,
 	  assert_backtrace (arg <= passive + passivelen);
 	  if (arg == passive + passivelen)
 	    {
-	      pthread_mutex_unlock (&np->lock);
-	      return EINVAL;
+	      err = EINVAL;
+	      goto out;
 	    }
 
 	  err = netfs_attempt_mksymlink (user->user, np, arg);
@@ -183,6 +187,11 @@ netfs_S_file_set_translator (struct protid *user,
                                         user->po->path, &np->transbox);
 
  out:
+  /* The call fails, and the message loop destroys the message with all
+     its rights.  The control port of the active translator stays with the
+     request; the transbox must not keep its name.  */
+  if (err && active_set)
+    np->transbox.active = MACH_PORT_NULL;
   pthread_mutex_unlock (&np->lock);
   return err;
 }

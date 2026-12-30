@@ -269,8 +269,11 @@ memobj_write (struct store *store,
 	      const void *buf, size_t len, size_t *amount)
 {
   *amount = len;
+  /* The fault handler of GNU Mach asks for reading and writing on a
+     write fault, so a window to copy into must allow both, as
+     libdiskfs does for its copies through a pager.  */
   return memobj_memcpy (store->port, addr << store->log2_block_size,
-			(void *) buf, amount, VM_PROT_WRITE);
+			(void *) buf, amount, VM_PROT_READ | VM_PROT_WRITE);
 }
 
 static error_t

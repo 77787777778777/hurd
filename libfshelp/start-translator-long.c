@@ -23,11 +23,13 @@
 #include <mach/notify.h>
 #include <mach.h>
 #include <errno.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <assert-backtrace.h>
 #include "fshelp.h"
 
@@ -190,6 +192,105 @@ service_fsys_startup (fshelp_open_fn_t underlying_open_fn, void *cookie,
 }
 
 
+/* The translators which were started here and have not been collected yet.
+   They are our children, and the process server keeps its record of a child
+   which has ended until its parent asks for the exit status.  Nobody here
+   wants to know that, so whenever another translator is started, we ask for
+   the first ones, and put those which still run to the end.  So the list does
+   not get much longer than the number of translators which run at the same
+   time.  A program which starts only one can still wait for it itself.  */
+struct translator
+{
+  pid_t pid;
+  struct translator *next;
+};
+
+static pthread_mutex_t translators_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct translator *translators, **translators_end = &translators;
+
+/* For how many we ask each time.  With more than one the list gets shorter
+   again after many have ended.  */
+#define MAX_COLLECTED_TRANSLATORS 4
+
+static void
+add_translator (struct translator *t)
+{
+  t->next = NULL;
+  pthread_mutex_lock (&translators_lock);
+  *translators_end = t;
+  translators_end = &t->next;
+  pthread_mutex_unlock (&translators_lock);
+}
+
+/* Make TASK our child and add it to the list.  Both calls can be interrupted.
+   They are repeated then, as TASK exists already and must be collected some
+   time, and EINTR is returned in the end.  */
+static error_t
+adopt_translator (process_t proc, task_t task)
+{
+  struct translator *t;
+  error_t err, interrupted = 0;
+
+  while ((err = proc_child (proc, task)) == EINTR)
+    interrupted = EINTR;
+  /* With EBUSY it had a parent already: that is us.  An interrupted call can
+     have done it, or the process server itself in a task namespace.  */
+  if (err && err != EBUSY)
+    return interrupted;
+
+  /* If this fails, the record of the translator stays in the process server
+     as long as we live.  */
+  t = malloc (sizeof *t);
+  if (! t)
+    return interrupted;
+  while ((err = proc_task2pid (proc, task, &t->pid)) == EINTR)
+    interrupted = EINTR;
+  if (err)
+    free (t);
+  else
+    add_translator (t);
+  return interrupted;
+}
+
+/* Returns EINTR if it was interrupted.  */
+static error_t
+collect_translators (void)
+{
+  struct translator *t, *next, **end = &t;
+  error_t err = 0;
+  int i;
+
+  /* Take the first ones off the list, since the process server should not be
+     called with the lock held.  */
+  pthread_mutex_lock (&translators_lock);
+  t = translators;
+  for (i = 0; i < MAX_COLLECTED_TRANSLATORS && *end; i++)
+    end = &(*end)->next;
+  translators = *end;
+  if (! translators)
+    translators_end = &translators;
+  *end = NULL;
+  pthread_mutex_unlock (&translators_lock);
+
+  for (; t; t = next)
+    {
+      pid_t pid = waitpid (t->pid, NULL, WNOHANG);
+
+      next = t->next;
+      if (pid > 0 || (pid < 0 && errno == ECHILD))
+	free (t);
+      else
+	{
+	  /* It still runs, or we could not ask.  */
+	  if (pid < 0 && errno == EINTR)
+	    err = EINTR;
+	  add_translator (t);
+	}
+    }
+
+  return err;
+}
+
 error_t
 fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
                               void *cookie, char *name, char *argz,
@@ -218,6 +319,10 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
   assert_backtrace (ports_len > INIT_PORT_BOOTSTRAP);
   assert_backtrace (ports_type == MACH_MSG_TYPE_COPY_SEND);
   assert_backtrace (fds_type == MACH_MSG_TYPE_COPY_SEND);
+
+  err = collect_translators ();
+  if (err)
+    return err;
 
   /* Find the translator itself.  Since argz has zero-separated elements, we
      can use it as a normal string representing the first element.  */
@@ -268,8 +373,9 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
       deallocate_proc = 0;
     }
 
-  proc_child (proc, task);
-  err = proc_task2proc (proc, task, &ports[INIT_PORT_PROC]);
+  err = adopt_translator (proc, task);
+  if (!err)
+    err = proc_task2proc (proc, task, &ports[INIT_PORT_PROC]);
   if (!err)
     {
       /* Try proc_setowner () for compatibility with

@@ -147,21 +147,14 @@ error_t (*trivfs_check_access_hook) (struct trivfs_control *, struct iouser *,
 				     mach_port_t, int *)
      = check_access_hook;
 
+/* Open the terminal for a user with the flags FLAGS: if nobody has it open,
+   set it up, and wait until there is a carrier.  global_lock must be held.  */
 static error_t
-open_hook (struct trivfs_control *cntl,
-	   struct iouser *user,
-	   int flags)
+open_terminal (int flags)
 {
   static int open_count = 0;	/* XXX debugging */
+  struct termios state;
   error_t err;
-
-  if (cntl == ptyctl)
-    return pty_open_hook (cntl, user, flags);
-
-  if ((flags & (O_READ|O_WRITE)) == 0)
-    return 0;
-
-  pthread_mutex_lock (&global_lock);
 
   if (!(termflags & TTY_OPEN))
     {
@@ -186,10 +179,7 @@ open_hook (struct trivfs_control *cntl,
       assert_backtrace (open_count > 0);	/* XXX debugging */
 
       if (termflags & EXCL_USE)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  return EBUSY;
-	}
+	return EBUSY;
     }
 
   open_count++;			/* XXX debugging */
@@ -201,19 +191,13 @@ open_hook (struct trivfs_control *cntl,
     {
       err = (*bottom->assert_dtr) ();
       if (err)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  return err;
-	}
+	return err;
 
       if ((termstate.c_cflag & CLOCAL) || (flags & O_NONBLOCK))
 	break;
 
       if (pthread_hurd_cond_wait_np (&carrier_alert, &global_lock))
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  return EINTR;
-	}
+	return EINTR;
 
       if (carrier_error)
 	break;
@@ -221,21 +205,38 @@ open_hook (struct trivfs_control *cntl,
 
   err = carrier_error;
   carrier_error = 0;
+  if (err)
+    return err;
 
+  state = termstate;
+  err = (*bottom->set_bits) (&state);
   if (!err)
     {
-      struct termios state = termstate;
-      err = (*bottom->set_bits) (&state);
-      if (!err)
-	{
-	  termstate = state;
-	  termflags |= TTY_OPEN;
-	}
-
-      if (bottom->gwinsz)
-	(*bottom->gwinsz) (&window_size);
+      termstate = state;
+      termflags |= TTY_OPEN;
     }
 
+  if (bottom->gwinsz)
+    (*bottom->gwinsz) (&window_size);
+
+  return err;
+}
+
+static error_t
+open_hook (struct trivfs_control *cntl,
+	   struct iouser *user,
+	   int flags)
+{
+  error_t err;
+
+  if (cntl == ptyctl)
+    return pty_open_hook (cntl, user, flags);
+
+  if ((flags & (O_READ|O_WRITE)) == 0)
+    return 0;
+
+  pthread_mutex_lock (&global_lock);
+  err = open_terminal (flags);
   pthread_mutex_unlock (&global_lock);
   return err;
 }
@@ -275,14 +276,64 @@ pi_destroy_hook (struct trivfs_protid *cred)
 }
 void (*trivfs_protid_destroy_hook) (struct trivfs_protid *) = pi_destroy_hook;
 
+/* There is one peropen less.  Close the terminal if that was the last one.
+   global_lock must be held.  */
+static void
+drop_peropen (void)
+{
+  nperopens--;
+  if (nperopens || !(termflags & TTY_OPEN))
+    return;
+
+  /* Empty queues */
+  clear_queue (inputq);
+  clear_queue (rawq);
+  (*bottom->notice_input_flushed) ();
+
+  /* This unlocks global_lock while it waits.  */
+  drain_output ();
+
+  /* Somebody may have opened the terminal meanwhile, and closed it again.  */
+  if (nperopens || !(termflags & TTY_OPEN))
+    return;
+
+  /* Possibly drop carrier */
+  if ((termstate.c_cflag & HUPCL) || (termflags & NO_CARRIER))
+    (*bottom->desert_dtr) ();
+
+  termflags &= ~TTY_OPEN;
+}
+
+/* Whether this thread opens the terminal as the controlling terminal of a
+   process.  That does not wait for a carrier, and open_hook is not called.  */
+static __thread int opening_ctty;
+
 static error_t
 po_create_hook (struct trivfs_peropen *po)
 {
+  error_t err;
+
   if (po->cntl == ptyctl)
     return pty_po_create_hook (po);
 
   pthread_mutex_lock (&global_lock);
   nperopens++;
+
+  /* open_hook has opened the terminal for PO.  But the last other user may have
+     closed it since then, as nobody knew of PO.  Now that it is counted this
+     cannot happen any more.  */
+  if ((po->openmodes & (O_READ|O_WRITE)) && !(termflags & TTY_OPEN)
+      && !opening_ctty)
+    {
+      err = open_terminal (po->openmodes);
+      if (err)
+	{
+	  drop_peropen ();
+	  pthread_mutex_unlock (&global_lock);
+	  return err;
+	}
+    }
+
   if (po->openmodes & O_ASYNC)
     {
       termflags |= ICKY_ASYNC;
@@ -309,22 +360,7 @@ po_destroy_hook (struct trivfs_peropen *po)
   if ((po->openmodes & O_ASYNC) && --num_icky_async_peropens == 0)
     termflags &= ~ICKY_ASYNC;
 
-  nperopens--;
-  if (!nperopens && (termflags & TTY_OPEN))
-    {
-      /* Empty queues */
-      clear_queue (inputq);
-      clear_queue (rawq);
-      (*bottom->notice_input_flushed) ();
-
-      drain_output ();
-
-      /* Possibly drop carrier */
-      if ((termstate.c_cflag & HUPCL) || (termflags & NO_CARRIER))
-	(*bottom->desert_dtr) ();
-
-      termflags &= ~TTY_OPEN;
-    }
+  drop_peropen ();
 
   pthread_mutex_unlock (&global_lock);
 }
@@ -409,7 +445,11 @@ S_termctty_open_terminal (struct port_info *pi,
     {
       err = iohelp_create_empty_iouser (&user);
       if (! err)
-        err = trivfs_open (termctl, user, flags, new_realnode, &newcred);
+	{
+	  opening_ctty = 1;
+	  err = trivfs_open (termctl, user, flags, new_realnode, &newcred);
+	  opening_ctty = 0;
+	}
       if (!err)
 	{
 	  *result = ports_get_right (newcred);

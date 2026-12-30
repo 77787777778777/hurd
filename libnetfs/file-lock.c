@@ -39,6 +39,8 @@ netfs_S_file_lock (struct protid *user,
   lock.l_whence = SEEK_SET;
   lock.l_start = 0;
   lock.l_len = 0;
+  /* A lock of flock has no owner to name in F_GETLK.  */
+  lock.l_pid = -1;
 
   if (flags & LOCK_UN)
     lock.l_type = F_UNLCK;

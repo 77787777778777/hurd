@@ -224,7 +224,7 @@ service_fsys_startup (fshelp_open_fn_t underlying_open_fn, void *cookie,
    They are our children, and the process server keeps its record of a child
    which has ended until its parent asks for the exit status.  Nobody here
    wants to know that, so whenever another translator is started, we ask for
-   the first four, and put those which still run to the end.  So the list does
+   the first ones, and put those which still run to the end.  So the list does
    not get much longer than the number of translators which run at the same
    time.  A program which starts only one can still wait for it itself.  */
 struct translator
@@ -235,6 +235,10 @@ struct translator
 
 static pthread_mutex_t translators_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct translator *translators, **translators_end = &translators;
+
+/* For how many we ask each time.  With more than one the list gets shorter
+   again after many have ended.  */
+#define MAX_COLLECTED_TRANSLATORS 4
 
 static void
 add_translator (struct translator *t)
@@ -288,7 +292,7 @@ collect_translators (void)
      called with the lock held.  */
   pthread_mutex_lock (&translators_lock);
   t = translators;
-  for (i = 0; i < 4 && *end; i++)
+  for (i = 0; i < MAX_COLLECTED_TRANSLATORS && *end; i++)
     end = &(*end)->next;
   translators = *end;
   if (! translators)

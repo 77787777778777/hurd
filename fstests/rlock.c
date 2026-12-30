@@ -339,6 +339,96 @@ flock_granted (int operation)
   return WEXITSTATUS (status) == 0;
 }
 
+/* Another process asks with F_GETLK for a lock of TYPE on the region and
+   says what the answer holds: the type of the lock in the way (F_UNLCK
+   when there is none) and its pid.  */
+static int
+asked (int type, off_t start, off_t len, pid_t *pid)
+{
+  int p[2], status, n;
+  struct flock fl;
+  pid_t child;
+
+  if (pipe (p))
+    _exit (2);
+  child = fork ();
+  if (child == 0)
+    {
+      int own = opened ();
+
+      memset (&fl, 0, sizeof fl);
+      fl.l_type = type;
+      fl.l_whence = SEEK_SET;
+      fl.l_start = start;
+      fl.l_len = len;
+      close (p[0]);
+      if (fcntl (own, F_GETLK, &fl))
+	_exit (3);
+      if (write (p[1], &fl, sizeof fl) != sizeof fl)
+	_exit (4);
+      _exit (0);
+    }
+  close (p[1]);
+  if (child < 0 || waitpid (child, &status, 0) != child
+      || !WIFEXITED (status) || WEXITSTATUS (status) != 0)
+    _exit (2);
+  n = read (p[0], &fl, sizeof fl);
+  close (p[0]);
+  if (n != sizeof fl)
+    _exit (2);
+  *pid = fl.l_pid;
+  return fl.l_type;
+}
+
+/* Who holds the lock: another process is told the pid of the one which set
+   it, also after the lock was cut in two; a lock of flock names no one.  */
+static void
+owner (int fd)
+{
+  pid_t me = getpid ();
+  pid_t pid;
+
+  set (fd, F_WRLCK, 10, 30);
+  pid = 0;
+  if (asked (F_WRLCK, 20, 10, &pid) != F_WRLCK || pid != me)
+    {
+      printf ("  bytes 20, length 10: the answer names %ld, not the %ld"
+	      " which set the lock\n", (long) pid, (long) me);
+      bad = 1;
+    }
+  set (fd, F_UNLCK, 20, 10);
+  pid = 0;
+  if (asked (F_RDLCK, 10, 10, &pid) != F_WRLCK || pid != me)
+    {
+      printf ("  the first half: the answer names %ld, not the %ld which set"
+	      " the lock\n", (long) pid, (long) me);
+      bad = 1;
+    }
+  pid = 0;
+  if (asked (F_RDLCK, 30, 10, &pid) != F_WRLCK || pid != me)
+    {
+      printf ("  the second half: the answer names %ld, not the %ld which set"
+	      " the lock\n", (long) pid, (long) me);
+      bad = 1;
+    }
+  set (fd, F_UNLCK, 0, 0);
+  pid = 0;
+  if (asked (F_WRLCK, 0, 0, &pid) != F_UNLCK)
+    {
+      printf ("  after the unlock: a lock is still in the way\n");
+      bad = 1;
+    }
+  if (flock (fd, LOCK_EX))
+    _exit (2);
+  pid = 0;
+  if (asked (F_WRLCK, 0, 0, &pid) != F_WRLCK || pid != -1)
+    {
+      printf ("  a lock of flock: the answer names %ld, not -1\n",
+	      (long) pid);
+      bad = 1;
+    }
+}
+
 /* The same for flock: from an exclusive lock to a shared one.  */
 static void
 flocked (int fd)
@@ -382,6 +472,7 @@ static const struct
     { "across-end", across_end },
     { "upgrade", upgrade },
     { "apart", apart },
+    { "owner", owner },
     { "flock", flocked },
   };
 

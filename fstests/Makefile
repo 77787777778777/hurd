@@ -35,6 +35,7 @@ cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihas
 pagercontrol: ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+freshimage: ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 pagerref: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
   -Wl,--wrap=_pager_S_memory_object_init \

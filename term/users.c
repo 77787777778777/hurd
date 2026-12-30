@@ -153,7 +153,6 @@ open_hook (struct trivfs_control *cntl,
 	   int flags)
 {
   static int open_count = 0;	/* XXX debugging */
-  int cancel = 0;
   error_t err;
 
   if (cntl == ptyctl)
@@ -195,8 +194,10 @@ open_hook (struct trivfs_control *cntl,
 
   open_count++;			/* XXX debugging */
 
-  /* Assert DTR if necessary. */
-  if (termflags & NO_CARRIER)
+  /* Assert DTR and wait for the carrier to turn on, if necessary.  Somebody else
+     may have opened and closed the terminal before this thread runs again.  Then
+     the carrier has gone once more, and nobody else would ask for it.  */
+  while (termflags & NO_CARRIER)
     {
       err = (*bottom->assert_dtr) ();
       if (err)
@@ -204,18 +205,18 @@ open_hook (struct trivfs_control *cntl,
 	  pthread_mutex_unlock (&global_lock);
 	  return err;
 	}
-    }
 
-  /* Wait for carrier to turn on. */
-  while (((termflags & NO_CARRIER) && !(termstate.c_cflag & CLOCAL))
-	 && !(flags & O_NONBLOCK)
-	 && !cancel)
-    cancel = pthread_hurd_cond_wait_np (&carrier_alert, &global_lock);
+      if ((termstate.c_cflag & CLOCAL) || (flags & O_NONBLOCK))
+	break;
 
-  if (cancel)
-    {
-      pthread_mutex_unlock (&global_lock);
-      return EINTR;
+      if (pthread_hurd_cond_wait_np (&carrier_alert, &global_lock))
+	{
+	  pthread_mutex_unlock (&global_lock);
+	  return EINTR;
+	}
+
+      if (carrier_error)
+	break;
     }
 
   err = carrier_error;

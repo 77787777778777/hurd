@@ -42,6 +42,8 @@ pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
   -Wl,--wrap=_pager_S_memory_object_data_return
 libpager-libsubst = ../libpager/libpager.a
 pagerref.o: memory_object_U.h
+pagergrow: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+pagergrow.o: memory_object_U.h
 trivfserr: ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 # The linker can only change the calls of a static library.
 libtrivfs-libsubst = ../libtrivfs/libtrivfs.a

@@ -269,7 +269,12 @@ netfs_S_dir_lookup (struct protid *dircred,
 				       &cookie,
 				       dirport,
 				       dircred->user,
-				       lastcomp ? flags : 0,
+				       /* As in libdiskfs, "foo/" does not ask
+					  for I/O here.  */
+				       ! lastcomp ? 0
+				       : mustbedir
+				       ? flags & ~(O_READ|O_WRITE|O_EXEC)
+				       : flags,
 				       ((np->nn_translated & S_IPTRANS)
 					? _netfs_translator_callback1
 					: fshelp_short_circuited_callback1),

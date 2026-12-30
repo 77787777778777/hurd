@@ -85,23 +85,22 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
     }
 
   if (err)
-    {
-      /* Signal that the user destroy hook shouldn't be called on NEWCRED.  */
-      newcred->realnode = MACH_PORT_NULL;
+    /* Signal that the user destroy hook shouldn't be called on NEWCRED.  */
+    newcred->realnode = MACH_PORT_NULL;
 
-      /* The client may have got the new port already.  */
-      ports_destroy_right (newcred);
-    }
+  if (newcred->user)
+    /* The client may have got the new port already, and may even have sent
+       the next request to it, so serve it after an error, too.  */
+    mach_port_move_member (mach_task_self (), newcred->pi.port_right,
+			   cred->po->cntl->protid_bucket->portset);
   else
-    {
-      mach_port_move_member (mach_task_self (), newcred->pi.port_right,
-			     cred->po->cntl->protid_bucket->portset);
-
-      /* The message loop releases the rights of a request which failed.  */
-      mach_port_deallocate (mach_task_self (), rendport);
-    }
+    ports_destroy_right (newcred);
 
   ports_port_deref (newcred);
+
+  /* The message loop releases the rights of a request which failed.  */
+  if (!err)
+    mach_port_deallocate (mach_task_self (), rendport);
 
   return err;
 }

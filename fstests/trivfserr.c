@@ -517,6 +517,9 @@ restrict_hook (void)
   restrict_fails (EIO);
 }
 
+/* The client may have the new port when this fails.  So a port which has a user
+   stays until nobody has a right to it any more: that is so here at once, and
+   the library is told.  */
 static void
 reauth_fails (error_t err)
 {
@@ -526,6 +529,8 @@ reauth_fails (error_t err)
   expect ("io_reauthenticate",
 	  trivfs_S_io_reauthenticate (cred, MACH_PORT_NULL, 0, rendezvous),
 	  err);
+  mach_msg_server_timeout (trivfs_demuxer, 0, cntl->protid_bucket->portset,
+			   MACH_RCV_TIMEOUT, 100);
   unchanged ();
 }
 

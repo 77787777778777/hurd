@@ -732,10 +732,28 @@ journal_free_buffer (journal_t *journal, journal_buffer_t *jb)
     free (jb);
 }
 
+/* CALL writes to the store.  Do it again as long as it is interrupted.
+
+   A commit or a checkpoint can run in the thread of an RPC, and this thread
+   is cancelled when the client gets a signal or dies.  A store that is a file
+   returns EINTR then.  But what is written here belongs to all clients, and an
+   error would make the file system read-only for everybody.
+
+   It returns EIEIO instead if the server of the file does not answer the
+   interruption in time.  The block may be written then or not, and writing it
+   again does no harm.  The server could also return that itself, each time.  */
+#define STORE_RETRY(call)						\
+  ({ error_t err_;							\
+     int tries_ = 10;							\
+     do									\
+       err_ = (call);							\
+     while (err_ == EINTR || (err_ == EIEIO && --tries_ > 0));		\
+     err_; })
+
 static void
 flush_to_disk (void)
 {
-  error_t err = store_sync (store);
+  error_t err = STORE_RETRY (store_sync (store));
   /* Warn on real I/O errors */
   if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
     ext2_warning ("device flush failed: %s", strerror (err));
@@ -802,7 +820,8 @@ journal_write_block (journal_t *journal, uint32_t logical_idx, void *data)
     }
 
   offset = journal_map_offset (journal, logical_idx);
-  err = store_write (store, offset, data, block_size, &written_amount);
+  err = STORE_RETRY (store_write (store, offset, data, block_size,
+				  &written_amount));
 
   if (err)
     {
@@ -1847,8 +1866,8 @@ journal_flush_intercepted_payloads (journal_t *journal,
 	  error_t err;
 
 	  /* Shadow data is fully settled and committed. */
-	  err =
-	    store_write (store, dev_block, jb->jb_shadow_data, block_size, &amount);
+	  err = STORE_RETRY (store_write (store, dev_block, jb->jb_shadow_data,
+					  block_size, &amount));
 
 	  JOURNAL_LOCK (journal);
 	  if (err)
@@ -1953,8 +1972,8 @@ journal_flush_checkpoints_locked (journal_t *journal, uint32_t target_free,
 		  JOURNAL_UNLOCK (journal);
 		  store_offset_t dev_block =
 		    (store_offset_t) b << log2_dev_blocks_per_fs_block;
-		  err =
-		    store_write (store, dev_block, data, block_size, &amount);
+		  err = STORE_RETRY (store_write (store, dev_block, data,
+						  block_size, &amount));
 		  JOURNAL_LOCK (journal);
 		}
 

@@ -73,15 +73,18 @@ try_set_translator (struct protid *cred,
       if ((control != MACH_PORT_NULL) && ((active_flags & FS_TRANS_EXCL) == 0))
 	{
 	  pthread_mutex_unlock (&np->lock);
+
+	  /* The translator can take as long as it likes to answer, and a
+	     commit waits for every open transaction: leave ours, which has
+	     changed nothing yet.  */
+	  diskfs_journal_stop_transaction (txn);
 	  err = fsys_goaway (control, killtrans_flags);
 	  mach_port_deallocate (mach_task_self (), control);
 	  if (err && (err != MIG_SERVER_DIED)
 	      && (err != MACH_SEND_INVALID_DEST))
-	    {
-	      diskfs_journal_stop_transaction (txn);
-	      return err;
-	    }
+	    return err;
 	  err = 0;
+	  txn = diskfs_journal_start_transaction ();
 	  pthread_mutex_lock (&np->lock);
 	}
       else if (control != MACH_PORT_NULL)

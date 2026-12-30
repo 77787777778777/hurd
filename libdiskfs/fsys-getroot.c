@@ -90,6 +90,10 @@ diskfs_S_fsys_getroot (struct diskfs_control *pt,
 	.next = &peropen_context,
       };
 
+      /* The translator can take as long as it likes to answer, and a
+	 commit waits for every open transaction: leave ours.  */
+      diskfs_journal_stop_transaction (txn);
+
       err = fshelp_fetch_root (&diskfs_root_node->transbox,
 			       &cookie, dotdot, &user, flags,
 			       _diskfs_translator_callback1,
@@ -100,7 +104,6 @@ diskfs_S_fsys_getroot (struct diskfs_control *pt,
 	  pthread_mutex_unlock (&diskfs_root_node->lock);
 	  pthread_rwlock_unlock (&diskfs_fsys_lock);
 	  drop_idvec ();
-	  diskfs_journal_stop_transaction (txn);
 	  if (!err)
 	    *returned_port_poly = MACH_MSG_TYPE_MOVE_SEND;
 	  return err;
@@ -108,6 +111,9 @@ diskfs_S_fsys_getroot (struct diskfs_control *pt,
 
       /* ENOENT means the translator was removed in the interim. */
       err = 0;
+      pthread_mutex_unlock (&diskfs_root_node->lock);
+      txn = diskfs_journal_start_transaction ();
+      pthread_mutex_lock (&diskfs_root_node->lock);
     }
 
   if (type == S_IFLNK && !(flags & (O_NOLINK | O_NOTRANS)))

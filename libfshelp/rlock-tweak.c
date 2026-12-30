@@ -45,25 +45,27 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
 		    struct flock64 *lock, mach_port_t rendezvous)
 {
   inline void
-  link_lock (struct rlock_list *l, loff_t start, loff_t len, int type)
+  link_lock (struct rlock_list *l, loff_t start, loff_t len, int type,
+	     int pid)
     {
       rlock_list_init (po, l);
       l->start = start;
       l->len = len;
       l->type = type;
+      l->pid = pid;
 
       list_link (po, po->locks, l);
       list_link (node, &box->locks, l);
     }
 
   inline struct rlock_list *
-  gen_lock (loff_t start, loff_t len, int type)
+  gen_lock (loff_t start, loff_t len, int type, int pid)
     {
       struct rlock_list *l = malloc (sizeof (struct rlock_list));
       if (! l)
         return NULL;
 
-      link_lock (l, start, len, type);
+      link_lock (l, start, len, type, pid);
       return l;
     }
 
@@ -158,7 +160,7 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
 				     l->len
 				       ? l->start + l->len - (start + len)
 				       : 0,
-				     l->type);
+				     l->type, l->pid);
 	      if (! upper_half)
 		return ENOMEM;
 
@@ -207,7 +209,7 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
      waiters look again.  A LEN of 0 reaches to the end of the file, however
      far that is.  Nothing changes when ENOMEM is returned.  */
   inline error_t
-  merge_in (loff_t start, loff_t len, int type)
+  merge_in (loff_t start, loff_t len, int type, int pid)
     {
       struct rlock_list *l, *next, *own, *rest;
       /* The first byte after the region, 0 when it has no end.  */
@@ -257,7 +259,8 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
 
 	      if (below && above)
 		{
-		  link_lock (rest, end, l_end ? l_end - end : 0, l->type);
+		  link_lock (rest, end, l_end ? l_end - end : 0, l->type,
+			     l->pid);
 		  rest = NULL;
 		}
 
@@ -277,7 +280,7 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
 	    }
 	}
 
-      link_lock (own, start, end ? end - start : 0, type);
+      link_lock (own, start, end ? end - start : 0, type, pid);
       free (rest);
       return 0;
     }
@@ -354,9 +357,9 @@ retry:
 	  lock->l_start = e->start;
 	  lock->l_whence = SEEK_SET;
 	  lock->l_len = e->len;
-	  /* XXX: This will be fixed when the proc_{user,server}_identify
-             RPCs are implemented */
-	  lock->l_pid = -1;
+	  /* The pid the caller told when it set the lock; -1 when it told
+	     none (flock, or a C library which does not send one).  */
+	  lock->l_pid = e->pid;
 	  return 0;
 	}
       else
@@ -370,7 +373,8 @@ retry:
       assert (cmd == F_SETLK64 || cmd == F_SETLKW64);
 
       if (! e)
-	return merge_in (start, len, lock->l_type);
+	return merge_in (start, len, lock->l_type,
+			 lock->l_pid > 0 ? lock->l_pid : -1);
       else
         {
 	  if (cmd == F_SETLKW64)

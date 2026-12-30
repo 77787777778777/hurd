@@ -42,6 +42,10 @@ struct rlock_list
   loff_t len;
   int type;
 
+  /* The process which set the lock, as the caller told it; -1 when
+     none was given (a lock of flock, or one set by an old C library).  */
+  int pid;
+
   struct rlock_linked_list node;
   struct rlock_linked_list po;
 

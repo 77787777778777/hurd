@@ -776,6 +776,9 @@ main (int argc, char **argv, char **envp)
   if (err)
     error (0, err, "wire_task_self");
 
+  /* Nobody can shut the system down without us.  */
+  task_set_essential (mach_task_self (), TRUE);
+
   err = argz_create (envp, &startup_envz, &startup_envz_len);
   assert_perror_backtrace (err);
 
@@ -1325,6 +1328,9 @@ start_child (const char *prog, char **progargs)
 	       NULL, 0,	/* OSF Mach */
 #endif
 	       0, &child_task);
+  /* The system does not get far without its first process.  So when memory is
+     used up, the kernel must choose another task to end.  */
+  task_set_essential (child_task, TRUE);
   proc_set_init_task (procserver, child_task);
   proc_task2pid (procserver, child_task, &child_pid);
   proc_task2proc (procserver, child_task, &default_ports[INIT_PORT_PROC]);

@@ -29,7 +29,7 @@ ports_interrupt_rpc_on_notification (void *object,
 				     struct rpc_info *rpc,
 				     mach_port_t port, mach_msg_id_t what)
 {
-  int req_notify;
+  int req_notify, check_notify;
   struct ports_notify *pn;
   struct rpc_notify *new_req, *req;
 
@@ -134,10 +134,26 @@ ports_interrupt_rpc_on_notification (void *object,
      notification (in which case our new request is likely to trigger an
      immediate notification).  */
   req_notify = !pn->pending;
-  if (req_notify)
+
+  /* The notification which PN waits for can have been requested for another
+     port with the same name: an rpc may release its port before it ends, and
+     PN stays until then.  */
+  check_notify = pn->pending && what == MACH_NOTIFY_DEAD_NAME;
+
+  if (req_notify || check_notify)
     pthread_mutex_lock (&pn->lock);
 
   pthread_mutex_unlock (&_ports_lock);
+
+  if (check_notify)
+    {
+      mach_port_type_t type;
+      error_t err = mach_port_type (mach_task_self (), port, &type);
+
+      req_notify = err || ! (type & MACH_PORT_TYPE_DNREQUEST);
+      if (! req_notify)
+	pthread_mutex_unlock (&pn->lock);
+    }
 
   if (req_notify)
     {

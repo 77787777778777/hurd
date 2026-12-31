@@ -505,6 +505,7 @@ S_proc_getprocinfo (struct proc *callerp,
   task_t task;			/* P's task port.  */
   mach_port_t msgport;		/* P's msgport, or MACH_PORT_NULL if none.  */
   int owned;
+  int task_ref = 0, msgport_ref = 0;
 
   /* No need to check CALLERP here; we don't use it. */
 
@@ -592,16 +593,61 @@ S_proc_getprocinfo (struct proc *callerp,
   check_msgport_death (p);
   msgport = p->p_msgport;
 
+  /* We use the task port and the message port after giving GLOBAL_LOCK up,
+     and P may be reaped meanwhile and give its names back.  Keep references
+     of our own until the end of this call.  */
+  if (MACH_PORT_VALID (task))
+    {
+      err = mach_port_mod_refs (mach_task_self (), task,
+				MACH_PORT_RIGHT_SEND, 1);
+      if (err == KERN_INVALID_RIGHT)
+	/* The name of the task died.  A new task may have its name by now;
+	   task_threads would give ESRCH for the old one, do the same.  */
+	return ESRCH;
+      if (err)
+	return err;
+      task_ref = 1;
+    }
+  if (MACH_PORT_VALID (msgport))
+    {
+      err = mach_port_mod_refs (mach_task_self (), msgport,
+				MACH_PORT_RIGHT_SEND, 1);
+      if (err == KERN_INVALID_RIGHT)
+	{
+	  /* The message port died since check_msgport_death checked it.
+	     Give the dead name back and go on as if the process had no
+	     message port.  */
+	  mach_port_deallocate (mach_task_self (), msgport);
+	  p->p_msgport = MACH_PORT_NULL;
+	  p->p_deadmsg = 1;
+	  msgport = MACH_PORT_NULL;
+	}
+      else if (err)
+	{
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
+	  return err;
+	}
+      else
+	msgport_ref = 1;
+    }
+
   if (*flags & PI_FETCH_THREAD_DETAILS)
     *flags |= PI_FETCH_THREADS;
 
   if (*flags & PI_FETCH_THREADS)
     {
-      err = task_threads (p->p_task, &thds, &nthreads);
+      err = task_threads (task, &thds, &nthreads);
       if (err == MACH_SEND_INVALID_DEST)
 	err = ESRCH;
       if (err)
-	return err;
+	{
+	  if (msgport_ref)
+	    mach_port_deallocate (mach_task_self (), msgport);
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
+	  return err;
+	}
     }
   else
     nthreads = 0;
@@ -622,6 +668,10 @@ S_proc_getprocinfo (struct proc *callerp,
 		mach_port_deallocate (mach_task_self (), thds[i]);
 	      munmap (thds, nthreads * sizeof (thread_t));
 	    }
+	  if (msgport_ref)
+	    mach_port_deallocate (mach_task_self (), msgport);
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
 	  return err;
 	}
       pi_alloced = 1;
@@ -824,6 +874,11 @@ S_proc_getprocinfo (struct proc *callerp,
 
   /* Reacquire GLOBAL_LOCK to make the central locking code happy.  */
   pthread_mutex_lock (&global_lock);
+
+  if (msgport_ref)
+    mach_port_deallocate (mach_task_self (), msgport);
+  if (task_ref)
+    mach_port_deallocate (mach_task_self (), task);
 
   return err;
 }

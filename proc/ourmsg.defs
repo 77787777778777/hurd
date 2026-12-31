@@ -9,4 +9,6 @@
 
 #define USERPREFIX nowait_
 
+#define MSG_IMPORTS msgoption MACH_SEND_TIMEOUT;
+
 #include <hurd/msg.defs>

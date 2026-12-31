@@ -129,6 +129,8 @@ void flush_node_pager (struct node *node);
 void write_all_disknodes (void);
 
 error_t fat_get_next_cluster (cluster_t cluster, cluster_t *next_cluster);
+void fat_read_fs_info (void);
+void fat_write_fs_info (void);
 int fat_count_subdirs (struct node *np);
 error_t fat_from_unix_filename (char *fn, const char *un, int ul,
 				unsigned char *reserved);

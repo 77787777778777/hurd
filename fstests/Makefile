@@ -56,3 +56,6 @@ trivfserr-LDFLAGS = $(foreach f, \
 	io_restrict_auth io_stat file_utimens file_utimes,-Wl,--wrap=$(f))
 authintr: auth_requestUser.o
 authintr.o: auth_request_U.h
+
+netgoaway: ../libnetfs/libnetfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+netgoaway-LDLIBS = -lpthread

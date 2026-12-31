@@ -54,8 +54,8 @@
 #include <unistd.h>
 
 /* How long the file system may take until writing says "Read-only file
-   system".  */
-#define RO_SECONDS 10
+   system".  The next commit comes within five seconds and finds it out.  */
+#define RO_SECONDS 30
 
 /* How long any step may take before SIGALRM ends the process.  */
 #define ALARM_SECONDS 40
@@ -145,9 +145,11 @@ main (int argc, char **argv)
   if (err)
     error (2, err, "cannot write a file at the start");
 
-  /* Write files and sync them until an error appears.  */
+  /* Write files and sync them until an error appears.  Together they can
+     take a minute or more, so each has its own time.  */
   for (i = 0; ; i++)
     {
+      alarm (ALARM_SECONDS);
       snprintf (name, sizeof name, "journalerror.%d", i);
       err = write_sync (name, data, sizeof data - 1);
       if (err)

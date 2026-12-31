@@ -344,10 +344,11 @@ error_t fshelp_rlock_po_fini (struct rlock_peropen *po)
    F_SETLK64, F_SETLKW64.  LOCK is passed by the user and is as defined by
    <fcntl.h>.
    RENDEZVOUS set to MACH_PORT_NULL indicates per opened file locking,
-   while !MACH_PORT_NULL indicates per process locking. l_pid is set
-   to -1 when a conflicting lock is taken by another process, like BSD
-   does. This and per process locking will be fixed by new proc RPCs
-   implementing proc_{server,user}_identify. */
+   while !MACH_PORT_NULL indicates per process locking.  That will
+   be fixed by new proc RPCs implementing proc_{server,user}_identify.
+   When a lock is set, l_pid is the process which sets it, or not positive
+   if the caller does not tell that.  F_GETLK64 sets l_pid to the process
+   that has set the conflicting lock, or to -1 if it is not known.  */
 
 error_t fshelp_rlock_tweak (struct rlock_box *box,
 			    pthread_mutex_t *mutex,

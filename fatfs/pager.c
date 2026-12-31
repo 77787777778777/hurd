@@ -534,11 +534,36 @@ fat_pager_write_page (vm_offset_t page, void *buf)
   if (page + vm_page_size > fat_end)
     length = fat_end - page;
 
-  page += first_fat_sector * bytes_per_sector;
-  err = store_write (store, page >> store->log2_block_size,
-		     buf, length, &amount);
-  if (!err && length != amount)
-    err = EIO;
+  if (fat_type == FAT32
+      && (read_word (sblock->compat.fat32.extension_flags) & (1 << 7)))
+    /* Only the active FAT is used.  */
+    {
+      size_t offset = (size_t) first_fat_sector * bytes_per_sector + page;
+
+      err = store_write (store, offset >> store->log2_block_size,
+			 buf, length, &amount);
+      if (! err && length != amount)
+	err = EIO;
+    }
+  else
+    /* Keep every copy of the FAT up to date.  */
+    {
+      unsigned int copy;
+
+      for (copy = 0; copy < sblock->nr_of_fat_tables; copy++)
+	{
+	  size_t offset = ((size_t) read_word (sblock->reserved_sectors)
+			   + (size_t) copy * sectors_per_fat)
+	    * bytes_per_sector + page;
+
+	  err = store_write (store, offset >> store->log2_block_size,
+			     buf, length, &amount);
+	  if (! err && length != amount)
+	    err = EIO;
+	  if (err)
+	    break;
+	}
+    }
 
   return err;
 }

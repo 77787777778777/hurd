@@ -152,6 +152,18 @@ buffer_write (struct buffer *b, const void *data, size_t len)
   if (len > size)
     len = size;
 
+  /* There is room for LEN bytes, but a part of it may be before the head.
+     Move the contents to the start of the array then, so that all the room
+     is behind them.  */
+  if (b->tail + len > b->buf + b->size)
+    {
+      size_t readable = buffer_size (b);
+
+      memmove (b->buf, b->head, readable);
+      b->head = b->buf;
+      b->tail = b->buf + readable;
+    }
+
   memcpy (b->tail, data, len);
   b->tail += len;
 

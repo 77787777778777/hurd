@@ -9,6 +9,8 @@
 
 #define USERPREFIX nowait_
 
+#define MSG_IMPORTS msgoption MACH_SEND_TIMEOUT;
+
 #define msg ourmsg		/* Change subsystem name for headers et al.  */
 
 #include <hurd/msg.defs>

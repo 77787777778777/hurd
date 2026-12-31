@@ -2900,8 +2900,10 @@ journal_write_commit_record (journal_t *journal,
  * Ensures there is enough free space in the ring buffer to commit the
  * transaction. If space is dangerously low, it forces a synchronous checkpoint.
  * MUST be called with JOURNAL_LOCK held.
+ * Returns 0 with room in the log, or EIO without it: then the caller must
+ * abort the commit, as after a failed write.
  */
-static inline void
+static inline error_t
 journal_ensure_commit_space_locked (journal_t *journal,
 				    const diskfs_transaction_t *txn)
 {
@@ -2930,11 +2932,17 @@ journal_ensure_commit_space_locked (journal_t *journal,
      is written: recovery then sees the state before this transaction.  */
   if (journal->j_free < needed)
     {
-      JRNL_LOG_WARN ("Transaction %u needs %u log blocks, but the journal "
-		     "has only %u.  Use a larger journal.",
-		     txn->t_tid, needed, journal->j_free);
-      assert_backtrace (journal->j_free >= needed);
+      if (needed > journal->j_last - journal->j_first)
+	JRNL_LOG_WARN ("Transaction %u needs %u log blocks, but the journal "
+		       "has only %u.  Use a larger journal.",
+		       txn->t_tid, needed, journal->j_last - journal->j_first);
+      else
+	JRNL_LOG_WARN ("Transaction %u needs %u log blocks: the journal is "
+		       "full and could not be emptied; the disk does not "
+		       "take its blocks.", txn->t_tid, needed);
+      return EIO;
     }
+  return 0;
 }
 
 /* The commit of TXN failed with ERR, partway through writing it to the
@@ -3101,7 +3109,13 @@ journal_commit_running_transaction_locked (journal_t *journal)
     JRNL_LOG_WARN ("Failed to create the successor transaction.");
   pthread_cond_broadcast (&journal->j_running_wait);
 
-  journal_ensure_commit_space_locked (journal, txn);
+  err = journal_ensure_commit_space_locked (journal, txn);
+  if (err)
+    {
+      /* TXN's blocks must not go home without their commit record.  */
+      JOURNAL_UNLOCK (journal);
+      goto abort_commit;
+    }
 
   txn->t_log_start = journal_next_block_would_be (journal);
   /* Unlock for I/O.  The successor is j_running_transaction, and this

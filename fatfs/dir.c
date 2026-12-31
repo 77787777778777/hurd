@@ -122,6 +122,19 @@ dirscanblock (vm_address_t blockoff, struct node *dp, int idx,
               const char *name, int namelen, enum lookup_type type,
               struct dirstat *ds, ino_t *inum);
 
+static void
+vi_leave_dirnode (ino_t inode, vi_key_t new_key)
+{
+  struct node *np = diskfs_cached_ifind (inode);
+  struct node *dp = diskfs_cached_ifind (new_key.dir_inode);
+
+  assert_backtrace (np != 0 && dp != 0);
+  refcounts_ref (&dp->refcounts, NULL);
+  if (np->dn->dirnode)
+    diskfs_nrele (np->dn->dirnode);
+  np->dn->dirnode = dp;
+}
+
 static int
 fatnamematch (const char *dirname, const char *username, size_t unamelen)
 {
@@ -701,13 +714,30 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   if (!is_dot)
     {
       vi_key_t entry_key;
+      int first;
 
       entry_key.dir_inode = dp->cache_id;
       entry_key.dir_offset = (uintptr_t) new - (uintptr_t) ds->mapbuf;
 
-      /* Set the key for this inode now because it wasn't know when
-	 the inode was initialized.  */
-      vi_change (vi_lookup (np->cache_id), entry_key);
+      /* Set the place of this inode now because it wasn't known when
+	 the inode was initialized.  A node not entered anywhere yet
+	 gets its first key and its directory; a node that already has
+	 a place is being renamed and gets a second key (the old name
+	 is removed later).  */
+      err = vi_enter (np->cache_id, entry_key, &first);
+      if (err)
+	{
+	  dirstat_unmap (ds);
+	  return err;
+	}
+
+      if (first && np->dn->dirnode != dp)
+	{
+	  refcounts_ref (&dp->refcounts, NULL);
+	  if (np->dn->dirnode)
+	    diskfs_nrele (np->dn->dirnode);
+	  np->dn->dirnode = dp;
+	}
     }
 
   {
@@ -745,6 +775,8 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 error_t
 diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 {
+  vi_key_t entry_key;
+
   assert_backtrace (ds->type == REMOVE);
   assert_backtrace (ds->stat == HERE_TIS);
 
@@ -752,9 +784,22 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 
   dp->dn_set_mtime = 1;
 
-  ds->entry->name[0] = FAT_DIR_NAME_DELETED;
+  /* The virtual inode of this entry gives the place up: an ordinary
+     removal leaves it not in a directory ({0,2}); while a rename is
+     under way the entry is the first of two places, and the second
+     becomes the first, with the node's directory changing to the
+     one of the new place.  "." and ".." have no virtual inode.  */
+  entry_key.dir_inode = dp->cache_id;
+  entry_key.dir_offset = (uintptr_t) ds->entry - (uintptr_t) ds->mapbuf;
+  {
+    ino_t inode;
+    vi_key_t new_key;
 
-  /* XXX Do something with dirrect? inode?  */
+    if (vi_leave (entry_key, &inode, &new_key) == VI_LEAVE_MOVED)
+      vi_leave_dirnode (inode, new_key);
+  }
+
+  ds->entry->name[0] = FAT_DIR_NAME_DELETED;
 
   dp->dn_set_mtime = 1;
 
@@ -772,48 +817,50 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 error_t
 diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 {
+  int is_dot = (!memcmp (ds->entry->name, FAT_DIR_NAME_DOT, 11)
+		|| !memcmp (ds->entry->name, FAT_DIR_NAME_DOTDOT, 11));
   error_t err;
-  vi_key_t entry_key;
-  mach_port_t control = MACH_PORT_NULL;
-  struct node *oldnp;
-  ino_t inode;
-  inode_t vinode;
-
-  /*  We need the inode and vinode of the old node.  */
-  entry_key.dir_inode = dp->cache_id;
-  entry_key.dir_offset = (uintptr_t) ds->entry - (uintptr_t) ds->mapbuf;
-  err = vi_rlookup (entry_key, &inode, &vinode, 0);
-  assert_backtrace (err != EINVAL);
-  if (err)
-    return err;
-
-  /*  Lookup the node, we already have a reference.  */
-  oldnp = diskfs_cached_ifind (inode);
 
   assert_backtrace (ds->type == RENAME);
   assert_backtrace (ds->stat == HERE_TIS);
 
   assert_backtrace (!diskfs_readonly);
 
-  /* Close the file, free the referenced held by clients.  */
-  err = fshelp_fetch_control (&oldnp->transbox, &control);
-  if (err)
-    return err;
-
-  /*  The link count must be 0 so the file will be removed and
-      the node will be dropped.  */
-  oldnp->dn_stat.st_nlink--;
-  assert_backtrace (!oldnp->dn_stat.st_nlink);
-
-  if (control)
+  if (!is_dot)
     {
-      fsys_goaway (control, FSYS_GOAWAY_UNLINK);
-      mach_port_deallocate (mach_task_self (), control);
+      vi_key_t entry_key;
+      ino_t old_inode;
+      vi_key_t new_key;
+      int first;
+
+      entry_key.dir_inode = dp->cache_id;
+      entry_key.dir_offset = (uintptr_t) ds->entry - (uintptr_t) ds->mapbuf;
+
+      /* The entry named OLDNP before; it gives the place up (a rename
+	 may have given it a second place; then that one becomes its
+	 first).  An update of OLDNP must not write over NP's entry.  */
+      if (vi_leave (entry_key, &old_inode, &new_key) == VI_LEAVE_MOVED)
+	vi_leave_dirnode (old_inode, new_key);
+
+      /* NP gets this place: as its first key when it is not entered
+	 anywhere yet, otherwise as its second key while the old name
+	 stays for the library to remove.  */
+      err = vi_enter (np->cache_id, entry_key, &first);
+      if (err)
+	{
+	  dirstat_unmap (ds);
+	  return err;
+	}
+
+      if (first && np->dn->dirnode != dp)
+	{
+	  refcounts_ref (&dp->refcounts, NULL);
+	  if (np->dn->dirnode)
+	    diskfs_nrele (np->dn->dirnode);
+	  np->dn->dirnode = dp;
+	}
     }
-  
-  /*  Put the new key in the vinode.  */
-  vi_change (vi_lookup (np->cache_id), entry_key);
-   
+
   dirstat_unmap (ds);
 
   dp->dn_set_mtime = 1;

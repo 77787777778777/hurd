@@ -2101,6 +2101,8 @@ call_asyncs (int dir)
        ar = nxt)
     {
       nxt = ar->next;
+      /* The send does not wait; when the queue of the receiver is full,
+	 SIGIO is lost, and the request stays for the next time.  */
       err = nowait_msg_sig_post (ar->notify, SIGIO, 0, async_id);
       if (err == MACH_SEND_INVALID_DEST)
 	{

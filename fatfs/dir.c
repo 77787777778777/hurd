@@ -655,6 +655,14 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       /* Extend the file.  */
       assert_backtrace (needed <= bytes_per_cluster);
 
+      /* The root directory of FAT12 and FAT16 is a fixed region and
+	 cannot grow.  */
+      if (dp == diskfs_root_node && (fat_type == FAT12 || fat_type == FAT16))
+	{
+	  dirstat_unmap (ds);
+	  return ENOSPC;
+	}
+
       oldsize = dp->dn_stat.st_size;
       while (oldsize + bytes_per_cluster > dp->allocsize)
         {
@@ -693,7 +701,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       vi_key_t entry_key;
 
       entry_key.dir_inode = dp->cache_id;
-      entry_key.dir_offset = (uintptr_t) ds->entry - (uintptr_t) ds->mapbuf;
+      entry_key.dir_offset = (uintptr_t) new - (uintptr_t) ds->mapbuf;
 
       /* Set the key for this inode now because it wasn't know when
 	 the inode was initialized.  */

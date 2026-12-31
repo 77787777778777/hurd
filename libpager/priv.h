@@ -152,8 +152,9 @@ extern struct port_class *_pager_class;
 
 /* Why the most recent pager lookup returned NULL, tracked per thread
    so a handler can tell a torn-down pager port from a bogus payload.
-   The queue records whether the request was received on a pager port;
-   the payload itself may already be freed when a worker resolves it.  */
+   The queue records whether the request was received on a pager port:
+   the request keeps the memory which the payload names, but a worker's
+   lookup finds nothing there once the receive right is gone.  */
 enum pager_lookup_failure
 {
   PAGER_LOOKUP_OK,

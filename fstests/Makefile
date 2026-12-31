@@ -36,3 +36,5 @@ cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihas
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
+authintr: auth_requestUser.o
+authintr.o: auth_request_U.h

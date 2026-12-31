@@ -22,6 +22,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
 #include <ctype.h>
+#include <time.h>
 #include <string.h>
 #include <dirent.h>
 #include <errno.h>
@@ -613,6 +614,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   int namelen = strlen (name);
   int needed = FAT_DIR_RECORDS (namelen);
   int is_dot = (!strcmp (name, ".") || !strcmp (name, ".."));
+  int is_dir = S_ISDIR (np->dn_stat.st_mode);
   error_t err;
   loff_t oldsize = 0;
 
@@ -683,16 +685,10 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
     }
 
   /* NEW points to the directory entry being written.  Now fill in the
-     data.  */
+     data.  The slot may have been a removed directory or a removed long
+     name before, so nothing of it can be left.  */
 
-  memcpy (new->name, field, 11);
-
-  write_word (new->first_cluster_low, np->dn->start_cluster & 0xffff);
-  write_word (new->first_cluster_high, np->dn->start_cluster >> 16);
-  write_dword (new->file_size, np->dn_stat.st_size);
-
-  if (!(name[0] == '.' && (name[1] == '\0' 
-			   || (name[1] == '.'  && name[2] =='\0'))))
+  if (!is_dot)
     {
       vi_key_t entry_key;
 
@@ -702,12 +698,26 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       /* Set the key for this inode now because it wasn't know when
 	 the inode was initialized.  */
       vi_change (vi_lookup (np->cache_id), entry_key);
-
-      if (np->dn_stat.st_mode & S_IFDIR)
-	new->attribute = FAT_DIR_ATTR_DIR;
     }
-  else
-    new->attribute = FAT_DIR_ATTR_DIR;
+
+  {
+    time_t now = time (0);
+    time_t mtime = np->dn_stat.st_mtim.tv_sec;
+    if (mtime == 0)
+      mtime = now;
+
+    memcpy (new->name, field, 11);
+    new->attribute = is_dir ? FAT_DIR_ATTR_DIR : FAT_DIR_ATTR_ARCHIVE;
+    new->reserved = reserved;
+    new->creation_time_centiseconds = 0;
+    fat_from_epoch (new->creation_date, new->creation_time, &now);
+    memcpy (new->last_access_date, new->creation_date, 2);
+    fat_from_epoch (new->write_date, new->write_time, &mtime);
+  }
+
+  write_word (new->first_cluster_low, np->dn->start_cluster & 0xffff);
+  write_word (new->first_cluster_high, np->dn->start_cluster >> 16);
+  write_dword (new->file_size, is_dir ? 0 : np->dn_stat.st_size);
 
   /* Mark the directory inode has having been written.  */
   dp->dn_set_mtime = 1;

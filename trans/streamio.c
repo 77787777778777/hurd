@@ -1144,9 +1144,15 @@ start_output (int nowait)
 
   assert_backtrace (output_buffer);
 
+  if (output_pending)
+    return 0;
+
   size = buffer_size (output_buffer);
 
-  if (size < dev_blksize || output_pending)
+  /* The device may have taken a part of a piece only.  What is left is in
+     pending_output, and when the device has room again it is sent even if
+     the output buffer is empty or holds less than a block to add.  */
+  if (size < dev_blksize && npending_output == 0)
     return 0;
 
   if (size + npending_output > IO_INBAND_MAX)
@@ -1155,8 +1161,11 @@ start_output (int nowait)
   if (dev_blksize != 1)
     size = size / dev_blksize * dev_blksize;
 
-  buffer_read (output_buffer, pending_output + npending_output, size);
-  npending_output += size;
+  if (size > 0)
+    {
+      buffer_read (output_buffer, pending_output + npending_output, size);
+      npending_output += size;
+    }
 
   err = device_write_request_inband (phys_device, phys_reply_writes,
 				     nowait? D_NOWAIT : 0,
@@ -1224,6 +1233,14 @@ device_write_reply_inband (mach_port_t reply, kern_return_t returncode, int amou
 	  npending_output -= amount;
 	  memmove (pending_output, pending_output + amount, npending_output);
 	}
+
+      /* The device has room again: send the next piece.  Without it,
+	 what is left in pending_output and in output_buffer stays there
+	 until the next write or the close; term/devio.c does the same
+	 after the answer of the device.  Without D_NOWAIT: that flag only
+	 makes the device fail when the carrier is down, and then we would
+	 close it.  */
+      start_output (0);
     }
   else
     dev_close ();

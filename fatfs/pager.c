@@ -565,6 +565,9 @@ fat_pager_write_page (vm_offset_t page, void *buf)
 	}
     }
 
+  if (! err && fat_type == FAT32)
+    fat_write_fs_info ();
+
   return err;
 }
 

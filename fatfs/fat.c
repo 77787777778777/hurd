@@ -25,6 +25,7 @@
 #include <assert-backtrace.h>
 #include <ctype.h>
 #include <time.h>
+#include <sys/mman.h>
 
 #include <hurd/store.h>
 #include <hurd/diskfs.h>
@@ -62,6 +63,18 @@ pthread_spinlock_t allocate_free_cluster_lock = PTHREAD_SPINLOCK_INITIALIZER;
    name in the fs_info block. 2 is the first data cluster in any
    FAT.  */
 cluster_t next_free_cluster = 2;
+
+/* Number of free clusters in the FAT, for the FSInfo sector of FAT32.
+   Counted from the FAT when the file system is mounted if the FSInfo
+   block cannot be believed.  */
+long fat_free_clusters;
+
+/* Byte offset on the store of the FSInfo sector, FAT32 only.  */
+size_t fat_fs_info_offset;
+
+/* Whether the FSInfo sector had the three signatures it must have
+   when the file system was mounted.  Only then can it be written.  */
+static int fat_fs_info_valid;
 
 
 /* Read the superblock.  */
@@ -203,6 +216,9 @@ fat_read_sblock (void)
       first_fat_sector *= sectors_per_fat;
     }
   first_fat_sector += read_word (sblock->reserved_sectors);
+  if (fat_type == FAT32)
+    fat_fs_info_offset = ((size_t) read_word (sblock->compat.fat32.fs_info_sector)
+			  << log2_bytes_per_sector);
 }
 
 
@@ -214,9 +230,19 @@ fat_write_next_cluster(cluster_t cluster, cluster_t next_cluster)
 {
   loff_t fat_entry_offset;
   cluster_t data;
+  cluster_t old_next;
 
   /* First data cluster is cluster 2.  */
   assert_backtrace (cluster >= 2 && cluster < nr_of_clusters + 2); 
+
+  /* Keep the count of free clusters right as they are given away and
+     made free again.  Two threads can be at this for different clusters
+     at once; the count is atomic.  */
+  fat_get_next_cluster (cluster, &old_next);
+  if (old_next == FAT_FREE_CLUSTER && next_cluster != FAT_FREE_CLUSTER)
+    __atomic_sub_fetch (&fat_free_clusters, 1, __ATOMIC_RELAXED);
+  else if (old_next != FAT_FREE_CLUSTER && next_cluster == FAT_FREE_CLUSTER)
+    __atomic_add_fetch (&fat_free_clusters, 1, __ATOMIC_RELAXED);
 
   switch (fat_type)
     {
@@ -613,6 +639,88 @@ fat_get_freespace (void)
     }
 
   return free_clusters;
+}
+
+/* Read the FSInfo sector of a FAT32 file system: the count of free
+   clusters and where to start looking for a free one.  Called after
+   the FAT has been mapped as fat_image.  A block whose signatures are
+   not what they should be is not believed, and the count is made by
+   walking the FAT.  */
+void
+fat_read_fs_info (void)
+{
+  struct fat_fs_info *info;
+  char *alloc;
+  void *buf;
+  size_t read = sizeof (struct fat_fs_info);
+  error_t err;
+
+  if (fat_type != FAT32)
+    return;
+
+  alloc = malloc (read);
+  if (! alloc)
+    {
+      fat_free_clusters = fat_get_freespace ();
+      return;
+    }
+
+  buf = alloc;
+  err = store_read (store, fat_fs_info_offset >> store->log2_block_size,
+		    read, &buf, &read);
+  info = buf;
+  if (! err && read == sizeof (struct fat_fs_info)
+      && read_dword (info->lead_signature) == FAT_FS_INFO_LEAD_SIGNATURE
+      && read_dword (info->struct_signature) == FAT_FS_INFO_STRUCT_SIGNATURE
+      && read_dword (info->trail_signature) == FAT_FS_INFO_TRAIL_SIGNAURE)
+    {
+      unsigned long free = read_dword (info->nr_of_free_clusters);
+      unsigned long next = read_dword (info->next_free_cluster);
+
+      fat_fs_info_valid = 1;
+      if (free != FAT_FS_NR_OF_FREE_CLUSTERS_UNKNOWN
+	  && free <= nr_of_clusters)
+	fat_free_clusters = free;
+      else
+	fat_free_clusters = fat_get_freespace ();
+
+      if (next >= 2 && next < nr_of_clusters + 2)
+	next_free_cluster = next;
+    }
+  else
+    fat_free_clusters = fat_get_freespace ();
+
+  if (buf && buf != alloc)
+    munmap (buf, round_page (sizeof (struct fat_fs_info)));
+  free (alloc);
+}
+
+/* Write the FSInfo sector of a FAT32 file system with the count of
+   free clusters and the next place to look for one.  Called after a
+   page of the FAT has been written.  */
+void
+fat_write_fs_info (void)
+{
+  struct fat_fs_info info;
+  size_t amount;
+  error_t err;
+
+  if (fat_type != FAT32 || !fat_fs_info_valid)
+    return;
+
+  memset (&info, 0, sizeof info);
+  write_dword (info.lead_signature, FAT_FS_INFO_LEAD_SIGNATURE);
+  write_dword (info.struct_signature, FAT_FS_INFO_STRUCT_SIGNATURE);
+  write_dword (info.nr_of_free_clusters, fat_free_clusters);
+  write_dword (info.next_free_cluster, next_free_cluster);
+  write_dword (info.trail_signature, FAT_FS_INFO_TRAIL_SIGNAURE);
+
+  err = store_write (store, fat_fs_info_offset >> store->log2_block_size,
+		     (void *) &info, sizeof info, &amount);
+  if (! err && amount != sizeof info)
+    err = EIO;
+  if (err)
+    error (0, err, "Cannot write the FSInfo sector");
 }
 
 

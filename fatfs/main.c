@@ -232,6 +232,7 @@ main (int argc, char **argv)
   fat_read_sblock ();
 
   create_fat_pager ();
+  fat_read_fs_info ();
 
   zerocluster = (vm_address_t) mmap (0, bytes_per_cluster, PROT_READ|PROT_WRITE,
 				     MAP_ANON, 0, 0);

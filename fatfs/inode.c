@@ -51,13 +51,15 @@ diskfs_user_make_node (struct node **npp, struct lookup_context *ctx)
   if (np == NULL)
     return ENOMEM;
 
+  /* A node that is in no directory yet is not read from the disk, so
+     nothing can be left unset here.  Its memory can have been another
+     node's.  */
+  memset (&np->dn_stat, 0, sizeof np->dn_stat);
+  np->allocsize = 0;
+
   /* Format specific data for the new node.  */
   dn = np->dn;
-  dn->pager = 0;
-  dn->first = 0;
-  dn->last = 0;
-  dn->length_of_chain = 0;
-  dn->chain_complete = 0;
+  memset (dn, 0, sizeof *dn);
   dn->chain_extension_lock = PTHREAD_SPINLOCK_INITIALIZER;
   pthread_rwlock_init (&dn->alloc_lock, NULL);
   pthread_rwlock_init (&dn->dirent_lock, NULL);
@@ -585,7 +587,6 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
 {
   error_t err;
   ino_t inum;
-  inode_t inode;
   struct node *np;
   struct lookup_context ctx = { dir: dir };
 
@@ -593,13 +594,16 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
 
   /* FIXME: We use a magic key here that signals read_node that we are
      not entered in any directory yet.  */
-  err = vi_new((struct vi_key) {0,2}, &inum, &inode);
+  err = vi_new((struct vi_key) {0,2}, &inum, &ctx.inode);
   if (err)
     return err;
 
   err = diskfs_cached_lookup_context (inum, &np, &ctx);
   if (err)
-    return err;
+    {
+      vi_free (ctx.inode);
+      return err;
+    }
 
   refcounts_ref (&dir->refcounts, NULL);
 

@@ -18,12 +18,14 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <hurd/hurd_types.h>
+#include <hurd/msg.h>
 #include <mach/message.h>
 #include <string.h>
 #include <assert-backtrace.h>
 #include <stdio.h>
 
 #include "proc.h"
+#include "mutated_ourmsg_U.h"
 
 /* From hurd/msg.defs: */
 #define RPCID_SIG_POST 23000
@@ -282,5 +284,190 @@ send_signal (mach_port_t msgport,
 
     default:			/* Other errors are safe to ignore.  */
       break;
+    }
+}
+
+/* msg_proc_newids is sent without waiting; a message meant for the message
+   port of a process whose queue is full is sent later by a thread of its
+   own.  Only the newest values for a process are kept; a later message
+   waits behind the one being sent.  */
+
+struct newids_pending
+{
+  struct newids_pending *next;
+  /* Send rights of our own for the message port and the latest task port.  */
+  mach_port_t process;
+  mach_port_t task;
+  pid_t ppid;
+  pid_t pgrp;
+  int orphaned;
+  int again;			/* newer values came while sending */
+};
+
+static pthread_mutex_t newids_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct newids_pending *newids_list;	/* Under NEWIDS_LOCK.  */
+
+/* NEWIDS_LOCK is held.  */
+static void
+unlink_newids_pending (struct newids_pending *p)
+{
+  struct newids_pending **prevp = &newids_list;
+
+  while (*prevp != p)
+    prevp = &(*prevp)->next;
+  *prevp = p->next;
+}
+
+static void
+free_newids_pending (struct newids_pending *p)
+{
+  if (MACH_PORT_VALID (p->process))
+    mach_port_deallocate (mach_task_self (), p->process);
+  if (MACH_PORT_VALID (p->task))
+    mach_port_deallocate (mach_task_self (), p->task);
+  free (p);
+}
+
+/* Send what the list entry asks for with msg_proc_newids, waiting as long
+   as the receiver needs to take it and for its answer; NEWIDS_LOCK is not
+   held while sending.  */
+static void *
+blocking_newids_send (void *arg)
+{
+  struct newids_pending *const p = arg;
+
+  pthread_setname_np (pthread_self (), "newids_send");
+
+  for (;;)
+    {
+      mach_port_t task;
+      pid_t ppid, pgrp;
+      int orphaned;
+      error_t err;
+      int again;
+
+      pthread_mutex_lock (&newids_lock);
+      task = p->task;
+      p->task = MACH_PORT_NULL;
+      ppid = p->ppid;
+      pgrp = p->pgrp;
+      orphaned = p->orphaned;
+      p->again = 0;
+      pthread_mutex_unlock (&newids_lock);
+
+      if (! MACH_PORT_VALID (task))
+	{
+	  /* Nothing can be sent without a task port.  */
+	  pthread_mutex_lock (&newids_lock);
+	  unlink_newids_pending (p);
+	  pthread_mutex_unlock (&newids_lock);
+	  free_newids_pending (p);
+	  return 0;
+	}
+
+      err = msg_proc_newids (p->process, task, ppid, pgrp, orphaned);
+      mach_port_deallocate (mach_task_self (), task);
+
+      pthread_mutex_lock (&newids_lock);
+      again = ! err && p->again;
+      if (! again)
+	{
+	  unlink_newids_pending (p);
+	  pthread_mutex_unlock (&newids_lock);
+	  free_newids_pending (p);
+	  return 0;
+	}
+      pthread_mutex_unlock (&newids_lock);
+    }
+}
+
+/* NEWIDS_LOCK is held.  P is waiting to send; the new values replace what
+   it has, and its sender sends them after what is on its way.  */
+static void
+absorb_newids (struct newids_pending *p, mach_port_t task, pid_t ppid,
+	       pid_t pgrp, int orphaned)
+{
+  if (MACH_PORT_VALID (task)
+      && mach_port_mod_refs (mach_task_self (), task,
+			     MACH_PORT_RIGHT_SEND, 1) == 0)
+    {
+      if (MACH_PORT_VALID (p->task))
+	mach_port_deallocate (mach_task_self (), p->task);
+      p->task = task;
+    }
+  p->ppid = ppid;
+  p->pgrp = pgrp;
+  p->orphaned = orphaned;
+  p->again = 1;
+}
+
+/* Tell the process at MSGPORT that its parent, its process group or its
+   orphaned status changed, without waiting for the message to fit.  */
+void
+send_newids (mach_port_t msgport, mach_port_t task, pid_t ppid, pid_t pgrp,
+	     int orphaned)
+{
+  struct newids_pending *p;
+  pthread_t thread;
+  error_t err;
+
+  pthread_mutex_lock (&newids_lock);
+  for (p = newids_list; p; p = p->next)
+    if (p->process == msgport)
+      break;
+  if (p)
+    {
+      absorb_newids (p, task, ppid, pgrp, orphaned);
+      pthread_mutex_unlock (&newids_lock);
+      return;
+    }
+  pthread_mutex_unlock (&newids_lock);
+
+  err = nowait_msg_proc_newids (msgport, task, ppid, pgrp, orphaned);
+  if (err != MACH_SEND_TIMED_OUT)
+    return;
+
+  /* The queue is full.  Keep our own references to the message port and
+     the task port while the message waits.  */
+  err = mach_port_mod_refs (mach_task_self (), msgport,
+			    MACH_PORT_RIGHT_SEND, 1);
+  if (err)
+    return;
+  err = mach_port_mod_refs (mach_task_self (), task,
+			    MACH_PORT_RIGHT_SEND, 1);
+  if (err)
+    {
+      mach_port_deallocate (mach_task_self (), msgport);
+      return;
+    }
+  p = malloc (sizeof *p);
+  if (! p)
+    {
+      mach_port_deallocate (mach_task_self (), task);
+      mach_port_deallocate (mach_task_self (), msgport);
+      return;
+    }
+  p->process = msgport;
+  p->task = task;
+  p->ppid = ppid;
+  p->pgrp = pgrp;
+  p->orphaned = orphaned;
+  p->again = 0;
+  pthread_mutex_lock (&newids_lock);
+  p->next = newids_list;
+  newids_list = p;
+  pthread_mutex_unlock (&newids_lock);
+
+  err = pthread_create (&thread, NULL, blocking_newids_send, p);
+  if (! err)
+    pthread_detach (thread);
+  else
+    {
+      errno = err;
+      perror ("pthread_create");
+      pthread_mutex_lock (&newids_lock);
+      unlink_newids_pending (p);
+      pthread_mutex_unlock (&newids_lock);
+      free_newids_pending (p);
     }
 }

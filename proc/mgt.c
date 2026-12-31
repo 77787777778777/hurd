@@ -629,38 +629,66 @@ S_proc_dostop (struct proc *p,
 {
   thread_t threadbuf[2], *threads = threadbuf;
   mach_msg_type_number_t nthreads = sizeof (threadbuf) / sizeof (thread_t);
+  task_t task;
   int i;
+  int got_threads = 0;
   error_t err;
 
   if (!p)
     return EOPNOTSUPP;
 
-  err = task_suspend (p->p_task);
-  if (err)
-    return err;
-  err = task_threads (p->p_task, &threads, &nthreads);
-  if (err)
-    {
-      task_resume (p->p_task);
-      return err;
-    }
-  /* We can not compare the thread ports with CONTTHREAD, as CONTTHREAD
-     might be a proxy port (for example in rpctrace).  For this reason
-     we suspend all threads and then resume  CONTTHREAD.  */
-  for (i = 0; i < nthreads; i++)
-    {
-      if (threads[i] != contthread)
-	thread_suspend (threads[i]);
-      mach_port_deallocate (mach_task_self (), threads[i]);
-    }
-  if (threads != threadbuf)
-    munmap (threads, nthreads * sizeof (thread_t));
-  err = task_resume (p->p_task);
+  /* Stopping the task means waiting until all of its threads have stopped.
+     A thread may have to wait for another server to finish what it was
+     doing before it can stop, this server too; so global_lock must not be
+     held while we wait.  We need only the task's port, and a reference of
+     our own keeps it while the lock is open.  */
+
+  task = p->p_task;
+  err = mach_port_mod_refs (mach_task_self (), task,
+			    MACH_PORT_RIGHT_SEND, 1);
   if (err)
     return err;
 
-  mach_port_deallocate (mach_task_self (), contthread);
-  return 0;
+  pthread_mutex_unlock (&global_lock);
+
+  err = task_suspend (task);
+  if (! err)
+    {
+      err = task_threads (task, &threads, &nthreads);
+      if (! err)
+	{
+	  got_threads = 1;
+	  /* We can not compare the thread ports with CONTTHREAD, as CONTTHREAD
+	     might be a proxy port (for example in rpctrace).  For this reason
+	     we suspend all threads and then resume  CONTTHREAD.  */
+	  for (i = 0; i < nthreads; i++)
+	    if (threads[i] != contthread)
+	      thread_suspend (threads[i]);
+	}
+
+      /* Take the suspension back, also when the threads could not be
+	 named: the task must not stay suspended because of us.  */
+      {
+	error_t resume_err = task_resume (task);
+	if (! err)
+	  err = resume_err;
+      }
+    }
+
+  pthread_mutex_lock (&global_lock);
+
+  /* Give back every port we have, in every way out.  */
+  if (got_threads)
+    for (i = 0; i < nthreads; i++)
+      mach_port_deallocate (mach_task_self (), threads[i]);
+  if (threads != threadbuf)
+    munmap (threads, nthreads * sizeof (thread_t));
+  mach_port_deallocate (mach_task_self (), task);
+  /* The continuation thread goes with the request when the call fails:
+     a routine keeps what came in the request only when it returns success. */
+  if (! err)
+    mach_port_deallocate (mach_task_self (), contthread);
+  return err;
 }
 
 /* Clean state of E before it is deallocated */

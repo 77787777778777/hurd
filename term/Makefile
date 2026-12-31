@@ -23,13 +23,15 @@ dir := term
 makemode := server
 
 target = term
-SRCS = devio.c munge.c users.c main.c ptyio.c hurdio.c xinl.c
+SRCS = devio.c munge.c users.c main.c ptyio.c hurdio.c xinl.c msg-limit.c
 
 HURDLIBS = trivfs fshelp iohelp ports ihash shouldbeinlibc
 LDLIBS = -lpthread
 OBJS = $(subst .c,.o,$(SRCS)) termServer.o device_replyServer.o tioctlServer.o ourmsgUser.o
 
 include ../Makeconf
+
+vpath msg-limit.c $(top_srcdir)/libps
 
 device_replyServer-CPPFLAGS = -DTypeCheck=0 -Wno-unused # XXX
 
@@ -38,3 +40,7 @@ device_reply-MIGSFLAGS=\
     "-DDEVICE_IMPORTS=import \"$(srcdir)/../libports/ports.h\";"
 tioctl-MIGSFLAGS = -imacros $(srcdir)/mig-mutate.h
 term-MIGSFLAGS = -imacros $(srcdir)/mig-mutate.h
+
+# The stub calls __mach_msg; msg_limit_mach_msg destroys the rights which a
+# timed out send gave back.
+ourmsgUser.o: CPPFLAGS += -D__mach_msg=msg_limit_mach_msg -include $(top_srcdir)/libps/msg-limit.h

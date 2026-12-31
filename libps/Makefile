@@ -24,15 +24,18 @@ makemode := library
 
 libname = libps
 SRCS = context.c filters.c fmt.c host.c proclist.c procstat.c spec.c \
-	tty.c user.c write.c ../utils/msgids.c
+	tty.c user.c write.c msg-limit.c ../utils/msgids.c
 installhdrs = ps.h
 installhdrsubdir = .
 
 HURDLIBS=ihash shouldbeinlibc
 OBJS = $(SRCS:.c=.o) msgUser.o termUser.o
 
-msg-MIGUFLAGS = -D'MSG_IMPORTS=waittime 1000;' -DUSERPREFIX=ps_
-term-MIGUFLAGS = -D'TERM_IMPORTS=waittime 1000;' -DUSERPREFIX=ps_
+msg-MIGUFLAGS = -D'MSG_IMPORTS=waittime 1000; msgoption MACH_SEND_TIMEOUT;' -DUSERPREFIX=ps_
+term-MIGUFLAGS = -D'TERM_IMPORTS=waittime 1000; msgoption MACH_SEND_TIMEOUT;' -DUSERPREFIX=ps_
+# The stubs call __mach_msg; msg_limit_mach_msg destroys the rights which a
+# timed out send gave back.
+msgUser.o termUser.o: CPPFLAGS += -D__mach_msg=msg_limit_mach_msg -include $(top_srcdir)/libps/msg-limit.h
 ../utils/msgids-CPPFLAGS = -DDATADIR=\"${datadir}\"
 
 ps_%.h: %_U.h

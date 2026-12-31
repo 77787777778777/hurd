@@ -22,12 +22,12 @@ makemode := server
 
 target = proc
 SRCS = wait.c hash.c host.c info.c main.c mgt.c pgrp.c msg.c \
-       cpu-types.c stubs.c dead-name.c
+       cpu-types.c stubs.c dead-name.c msg-limit.c
 
 MIGSFLAGS = -imacros $(srcdir)/mig-mutate.h
 
 MIGSTUBS = processServer.o task_notifyServer.o \
-	ourmsgUser.o proc_excUser.o proc_excServer.o
+	ourmsgUser.o limitedmsgUser.o proc_excUser.o proc_excServer.o
 OBJS = $(SRCS:.c=.o) $(MIGSTUBS)
 HURDLIBS = ihash ports shouldbeinlibc
 LDLIBS = -lpthread
@@ -40,5 +40,11 @@ proc-LDFLAGS = -Wl,-z,stack-size=$(INITIAL_STACK_SIZE)
 
 include ../Makeconf
 
+vpath msg-limit.c $(top_srcdir)/libps
+
 mutated_ourmsg_U.h: ourmsg_U.h
 	sed -e 's/_msg_user_/_ourmsg_user_/' < $< > $@
+
+# The stubs call __mach_msg; msg_limit_mach_msg destroys the rights which a
+# timed out send gave back.
+ourmsgUser.o limitedmsgUser.o: CPPFLAGS += -D__mach_msg=msg_limit_mach_msg -include $(top_srcdir)/libps/msg-limit.h

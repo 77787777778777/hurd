@@ -380,7 +380,8 @@ write_node (struct node *np)
       write_word (dr->first_cluster_low, np->dn->start_cluster & 0xffff);
       write_word (dr->first_cluster_high, np->dn->start_cluster >> 16);
 
-      write_dword (dr->file_size, st->st_size);
+      write_dword (dr->file_size,
+		   S_ISDIR (st->st_mode) ? 0 : st->st_size);
 
       /* Write time.  */
       fat_from_epoch ((unsigned char *) &dr->write_date,

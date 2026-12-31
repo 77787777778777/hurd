@@ -66,6 +66,7 @@ struct request
   struct item item;
   mig_routine_t routine;
   int pager_port;		/* received on a pager-class port */
+  struct port_info *pi;		/* what the payload names, referenced */
 };
 
 /* A struct request object is immediately followed by the received
@@ -167,11 +168,11 @@ pager_demuxer (struct pager_requests *requests,
   /* libports holds a reference to the port while demuxing, so the
      payload names a live port_info here.  Every message of a pager's port
      takes a turn, also one which is not queued.  */
+  struct port_info *pi = NULL;
   if (MACH_MSGH_BITS_LOCAL (inp->msgh_bits)
       == MACH_MSG_TYPE_PROTECTED_PAYLOAD)
     {
-      struct port_info *pi =
-	(struct port_info *) inp->msgh_protected_payload;
+      pi = (struct port_info *) inp->msgh_protected_payload;
       if (pi && pi->class == _pager_class)
 	p = (struct pager *) pi;
     }
@@ -180,7 +181,7 @@ pager_demuxer (struct pager_requests *requests,
   if (pager_routine)
     {
       /* Remember whether it was a pager port: the worker's lookup runs
-	 later, after the port may be torn down and its payload freed.  */
+	 later, after the port may be torn down.  */
       pager_port = p != NULL;
       routine = pager_routine;
     }
@@ -217,6 +218,13 @@ pager_demuxer (struct pager_requests *requests,
   r->routine = routine;
   r->pager_port = pager_port;
   memcpy (request_inp (r), inp, inp->msgh_size);
+
+  /* The message is handled after libports has dropped its reference, and
+     the worker looks the payload up only then.  Keep the port_info until
+     that is done, so that its memory cannot become another object's.  */
+  r->pi = pi;
+  if (pi)
+    ports_port_ref (pi);
 
   pthread_mutex_lock (&requests->lock);
 
@@ -532,6 +540,10 @@ worker_func (void *arg)
 	 so the error reply below can still be sent.  */
       request->Head.msgh_remote_port = MACH_PORT_NULL;
       pager_destroy_request_ports (&request->Head);
+
+      /* This may be the last reference and run the clean routine.  */
+      if (r->pi)
+	ports_port_deref (r->pi);
 
       switch (reply->RetCode)
 	{

@@ -40,6 +40,13 @@ pagergrow: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../
 libpager-libsubst = ../libpager/libpager.a
 pagergrow.o: memory_object_U.h
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+pagerref: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
+  -Wl,--wrap=_pager_S_memory_object_init \
+  -Wl,--wrap=_pager_S_memory_object_data_request \
+  -Wl,--wrap=_pager_S_memory_object_data_return
+libpager-libsubst = ../libpager/libpager.a
+pagerref.o: memory_object_U.h
 memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 authintr: auth_requestUser.o
 authintr.o: auth_request_U.h

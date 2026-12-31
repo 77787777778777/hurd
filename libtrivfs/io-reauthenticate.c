@@ -33,7 +33,7 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
   struct trivfs_protid *newcred;
   error_t err;
   auth_t auth;
-  mach_port_t newright;
+  mach_port_t newright, gratuitous;
 
   if (cred == 0)
     return EOPNOTSUPP;
@@ -55,6 +55,11 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
   auth = getauth ();
   newright = ports_get_send_right (newcred);
   assert_backtrace (newright != MACH_PORT_NULL);
+
+  /* The client drops its right to CRED as soon as it has the new port, and
+     the underlying node is only asked after that.  Add a gratuitous send right
+     to avoid a no-senders notification, which would interrupt us.  */
+  gratuitous = ports_get_send_right (cred);
 
   err = iohelp_reauth (&newcred->user, auth, rendport, newright, 1);
   mach_port_deallocate (mach_task_self (), auth);
@@ -97,6 +102,8 @@ trivfs_S_io_reauthenticate (struct trivfs_protid *cred,
     ports_destroy_right (newcred);
 
   ports_port_deref (newcred);
+
+  mach_port_deallocate (mach_task_self (), gratuitous);
 
   /* The message loop releases the rights of a request which failed.  */
   if (!err)

@@ -278,7 +278,13 @@ pager_clear_user_data (struct user_pager_info *pager);
 /* The use must define this function.  This will be called when the ports
    library wants to drop weak references.  The pager library creates no
    weak references itself.  If the user doesn't either, then it's OK for
-   this function to do nothing.  */
+   this function to do nothing.
+
+   If the user can make a hard reference out of its weak one, that may have
+   happened between the end of the last hard reference and this call.  So look
+   whether the pager is in use again, with the lock held that guards the weak
+   reference, and keep the weak reference then: this function will be called
+   once more.  */
 void
 pager_dropweak (struct user_pager_info *p);
 

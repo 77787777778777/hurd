@@ -817,8 +817,10 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
 error_t
 diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 {
+  int is_dir = S_ISDIR (np->dn_stat.st_mode);
   int is_dot = (!memcmp (ds->entry->name, FAT_DIR_NAME_DOT, 11)
 		|| !memcmp (ds->entry->name, FAT_DIR_NAME_DOTDOT, 11));
+  time_t mtime = np->dn_stat.st_mtim.tv_sec;
   error_t err;
 
   assert_backtrace (ds->type == RENAME);
@@ -860,6 +862,15 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 	  np->dn->dirnode = dp;
 	}
     }
+
+  /* The entry now names NP: its clusters, size, attribute and time
+     have to be NP's.  A directory keeps a file size of zero.  */
+  write_word (ds->entry->first_cluster_low, np->dn->start_cluster & 0xffff);
+  write_word (ds->entry->first_cluster_high, np->dn->start_cluster >> 16);
+  write_dword (ds->entry->file_size, is_dir ? 0 : np->dn_stat.st_size);
+  ds->entry->attribute = is_dir ? FAT_DIR_ATTR_DIR : FAT_DIR_ATTR_ARCHIVE;
+  if (mtime != 0)
+    fat_from_epoch (ds->entry->write_date, ds->entry->write_time, &mtime);
 
   dirstat_unmap (ds);
 

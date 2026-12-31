@@ -99,6 +99,12 @@ diskfs_S_fsys_getroot (struct diskfs_control *pt,
 			       _diskfs_translator_callback1,
 			       _diskfs_translator_callback2,
 			       retry, retryname, returned_port);
+
+      /* The translator has got a right to DOTDOT of its own.  The one that
+	 came with this call is ours if the call succeeds.  */
+      if (!err && dotdot != MACH_PORT_NULL)
+	mach_port_deallocate (mach_task_self (), dotdot);
+
       if (err != ENOENT)
 	{
 	  pthread_mutex_unlock (&diskfs_root_node->lock);

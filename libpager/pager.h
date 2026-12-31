@@ -199,6 +199,8 @@ pager_fault_log (const char *func, unsigned long addr, unsigned int code,
 
 /* Try to copy *SIZE bytes between the region OTHER points to
    and the region at OFFSET in the pager indicated by PAGER and MEMOBJ.
+   PAGER is null if the pager of MEMOBJ is not in this task, as with the
+   files of a tmpfs.
    If PROT is VM_PROT_READ, copying is from the pager to OTHER;
    if PROT contains VM_PROT_WRITE, copying is from OTHER into the pager.
    *SIZE is always filled in the actual number of bytes successfully copied.

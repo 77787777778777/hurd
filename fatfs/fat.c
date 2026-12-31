@@ -616,8 +616,110 @@ fat_get_freespace (void)
 }
 
 
-/* FILE must be a buffer with 13 characters.  */
-void fat_to_unix_filename(const char *name, char *file)
+/* Is C allowed in a FAT short name?  Letters and digits are handled by
+   the caller; these are the special characters DOS allows.  */
+static int
+fat_short_char (unsigned char c)
+{
+  switch (c)
+    {
+    case '$': case '%': case '\'': case '-': case '_': case '@':
+    case '~': case '`': case '!': case '(': case ')': case '{':
+    case '}': case '^': case '#': case '&':
+      return 1;
+    default:
+      return 0;
+    }
+}
+
+/* Turn the unix file name UN of length UL into the 11-byte FAT short
+   name FN, and set *RESERVED to the value of the reserved byte: the
+   lower-case flags Windows and Linux write there when the whole base
+   or extension is in lower case.  A name that does not fit 8 + 3
+   letters or has a character a short name cannot have is refused:
+   ENAMETOOLONG or EINVAL.  */
+error_t
+fat_from_unix_filename (char *fn, const char *un, int ul,
+			unsigned char *reserved)
+{
+  const char *dot = 0;
+  int base_len, ext_len, i;
+  int base_lower = 0, base_upper = 0, ext_lower = 0, ext_upper = 0;
+
+  if (ul < 1)
+    return EINVAL;
+
+  for (i = 0; i < ul; i++)
+    if (un[i] == '.')
+      {
+	if (dot)
+	  return EINVAL;		/* More than one dot.  */
+	dot = un + i;
+      }
+
+  if (dot)
+    {
+      base_len = dot - un;
+      ext_len = ul - base_len - 1;
+    }
+  else
+    {
+      base_len = ul;
+      ext_len = 0;
+    }
+
+  if (base_len < 1)
+    return EINVAL;
+  if (base_len > 8 || ext_len > 3)
+    return ENAMETOOLONG;
+
+  memset (fn, ' ', 11);
+
+  for (i = 0; i < base_len; i++)
+    {
+      unsigned char c = un[i];
+
+      if (c >= 'a' && c <= 'z')
+	{
+	  base_lower = 1;
+	  c += 'A' - 'a';
+	}
+      else if (c >= 'A' && c <= 'Z')
+	base_upper = 1;
+      else if ((c < '0' || c > '9') && !fat_short_char (c))
+	return EINVAL;
+      fn[i] = c;
+    }
+
+  for (i = 0; i < ext_len; i++)
+    {
+      unsigned char c = un[base_len + 1 + i];
+
+      if (c >= 'a' && c <= 'z')
+	{
+	  ext_lower = 1;
+	  c += 'A' - 'a';
+	}
+      else if (c >= 'A' && c <= 'Z')
+	ext_upper = 1;
+      else if ((c < '0' || c > '9') && !fat_short_char (c))
+	return EINVAL;
+      fn[8 + i] = c;
+    }
+
+  *reserved = 0;
+  if (base_lower && !base_upper)
+    *reserved |= FAT_DIR_RESERVED_LOWER_BASE;
+  if (ext_lower && !ext_upper)
+    *reserved |= FAT_DIR_RESERVED_LOWER_EXT;
+
+  return 0;
+}
+
+/* FILE must be a buffer with 13 characters.  RESERVED is the reserved
+   byte of the directory entry: the lower-case flags.  */
+void
+fat_to_unix_filename (const char *name, unsigned char reserved, char *file)
 {
   int npos;
   int fpos = 0;
@@ -625,28 +727,29 @@ void fat_to_unix_filename(const char *name, char *file)
 
   for (npos = 0; npos < 11; npos++)
     {
-      if (name[npos] == ' ')
+      unsigned char c = name[npos];
+
+      if (c == ' ')
 	{
 	  if (ext)
-	    {
-	      break;
-	    }
-	  else
-	    {
-	      file[fpos] = '.';
-	      fpos++;
-	      ext = 1;
-	      while (npos < 7 && name[npos+1] == ' ') npos++;
-	    }
+	    break;
+	  file[fpos++] = '.';
+	  ext = 1;
+	  while (npos < 7 && name[npos+1] == ' ')
+	    npos++;
 	}
       else
 	{
-	  file[fpos] = name[npos];
-	  fpos++;
+	  if (npos == 0 && c == FAT_DIR_NAME_REPLACE_DELETED)
+	    c = FAT_DIR_NAME_DELETED;
+	  if ((npos < 8 && (reserved & FAT_DIR_RESERVED_LOWER_BASE))
+	      || (npos >= 8 && (reserved & FAT_DIR_RESERVED_LOWER_EXT)))
+	    if (c >= 'A' && c <= 'Z')
+	      c += 'a' - 'A';
+	  file[fpos++] = c;
 	  if (npos == 7)
 	    {
-	      file[fpos] = '.';
-	      fpos++;
+	      file[fpos++] = '.';
 	      ext = 1;
 	    }
 	}
@@ -656,55 +759,6 @@ void fat_to_unix_filename(const char *name, char *file)
   else
     file[fpos] = '\0';
 }
-
-void
-fat_from_unix_filename(char *fn, const char *un, int ul)
-{
-  int fp = 0;
-  int up = 0;
-  int ext = 0;
-
-  while (fp < 11)
-    {
-      if (up == ul)
-	{
-	  /* We parsed the complete unix filename.  */
-	  while (fp < 11)
-	    fn[fp++] = ' ';
-	}
-      else
-	{
-	  if (!ext)
-	    {
-	      if (un[up] == '.')
-		{
-		  while (fp < 8)
-		    fn[fp++] = ' ';
-		  ext = 1;
-		  un++;
-		}
-	      else if (fp == 8)
-		{
-		  while (un[up++] != '.' && up < ul);
-		  ext = 1;
-		}
-	      else
-		  fn[fp++] = toupper(un[ul++]);
-	    }
-	  else
-	    {
-	      if (un[up] == '.')
-		{
-		  while (fp < 11)
-		    fn[fp++] = ' ';
-		}
-	      else
-		fn[fp++] = toupper(un[up++]);
-	    }
-	}
-    }
-}
-
 
 /* Return Epoch-based time from a MSDOS time/date pair.  */
 void

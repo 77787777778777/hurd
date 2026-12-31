@@ -280,6 +280,11 @@ struct fat_fs_info
    after checking for it.  */
 #define FAT_DIR_NAME_REPLACE_DELETED '\x05'
 
+/* Bits of the reserved byte of a directory entry: the name is to be
+   shown in lower case.  Windows and Linux write them.  */
+#define FAT_DIR_RESERVED_LOWER_BASE 0x08
+#define FAT_DIR_RESERVED_LOWER_EXT  0x10
+
 #define FAT_DIR_NAME_DOT	".          "
 #define FAT_DIR_NAME_DOTDOT	"..         "
 

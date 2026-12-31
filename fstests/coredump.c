@@ -37,12 +37,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define PROGRAMS 3
 
 static char name[] = "coredump.core-0";
+static const char big_name[] = "coredump.big";
 static size_t page;
 
 /* How many of the REGIONS pages at MEMORY are in the core file, each as a
@@ -83,6 +85,106 @@ found (const char *memory, unsigned int regions)
   if (fd >= 0)
     close (fd);
   return good;
+}
+
+static unsigned int
+found_big (const char *memory, size_t bytes)
+{
+  ElfW(Ehdr) hdr;
+  ElfW(Phdr) ph;
+  unsigned int good = 0, number, pages = bytes / page;
+  int fd = open (big_name, O_RDONLY);
+
+  if (fd < 0 || pread (fd, &hdr, sizeof hdr, 0) != sizeof hdr)
+    {
+      printf (", no core file");
+      return 0;
+    }
+  for (unsigned int i = 0; i < hdr.e_phnum; i++)
+    {
+      if (pread (fd, &ph, sizeof ph, hdr.e_phoff + i * sizeof ph) != sizeof ph)
+	break;
+      if (ph.p_type != PT_LOAD || ph.p_vaddr != (ElfW(Addr)) memory
+	  || ph.p_memsz != bytes)
+	continue;
+      if (ph.p_filesz != bytes)
+	break;
+      for (number = 0; number < pages; number++)
+	{
+	  unsigned int word = 0;
+
+	  if (pread (fd, &word, sizeof word,
+		     ph.p_offset + number * page) == sizeof word
+	      && word == number)
+	    good++;
+	}
+      break;
+    }
+  close (fd);
+  return good;
+}
+
+static int
+run_big (void)
+{
+  size_t bytes = 16ul * 1024 * 1024;
+  unsigned int pages = bytes / page, number, good;
+  char *memory;
+  pid_t pid;
+  int status = 0, left = 900, ended = 0, ok;
+
+  unlink (big_name);
+  memory = mmap (NULL, bytes, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (memory == MAP_FAILED)
+    {
+      perror ("mmap");
+      return 0;
+    }
+  for (number = 0; number < pages; number++)
+    *(unsigned int *) (memory + number * page) = number;
+
+  pid = fork ();
+  if (pid == 0)
+    {
+      setenv ("COREFILE", big_name, 1);
+      setrlimit (RLIMIT_CORE,
+		 &(struct rlimit) { RLIM_INFINITY, RLIM_INFINITY });
+      raise (SIGSEGV);
+      _exit (0);
+    }
+  while (left > 0)
+    {
+      if (waitpid (pid, &status, WNOHANG) != 0)
+	{
+	  ended = 1;
+	  break;
+	}
+      usleep (100000);
+      left--;
+    }
+
+  printf ("16 MiB region: ");
+  if (! ended)
+    {
+      kill (pid, SIGKILL);
+      waitpid (pid, &status, 0);
+      printf ("the program did not end in 90 s: FAIL\n");
+      ok = 0;
+    }
+  else
+    {
+      ok = WIFSIGNALED (status) && WTERMSIG (status) == SIGSEGV
+	&& WCOREDUMP (status);
+      printf ("ended with status %#x", status);
+      good = found_big (memory, bytes);
+      ok &= good == pages;
+      printf (", %u of %u pages in the core file: %s\n",
+	      good, pages, ok ? "ok" : "FAIL");
+    }
+  unlink (big_name);
+  munmap (memory, bytes);
+  return ok;
 }
 
 static int
@@ -180,5 +282,6 @@ main (int argc, char **argv)
   if (argc == 1)
     for (i = 0; i < 3; i++)
       failed |= ! run (regions[i]);
+  failed |= ! run_big ();
   return failed;
 }

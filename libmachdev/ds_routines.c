@@ -115,8 +115,11 @@ ds_device_open (mach_port_t open_port, mach_port_t reply_port,
         break;
     }
 
-  /* Fall back to opening kernel device master */
-  if (err)
+  /* Fall back to opening kernel device master, when no emulation knows the
+     device.  An emulation which knows it may refuse it for a reason of its
+     own (D_READ_ONLY, for instance); the kernel does not know it at all,
+     and its answer would hide that reason.  */
+  if (err == D_NO_SUCH_DEVICE)
     {
       err = get_privileged_ports(NULL, &dev_master);
       if (!err)

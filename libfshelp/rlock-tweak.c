@@ -164,6 +164,14 @@ fshelp_rlock_tweak (struct rlock_box *box, pthread_mutex_t *mutex,
 
 	      l->len = start - l->start;
 
+	      /* What a waiter wants may be free now, or belong to the
+		 upper half.  */
+	      if (l->waiting)
+		{
+		  l->waiting = 0;
+		  pthread_cond_broadcast (&l->wait);
+		}
+
 	      return 0;
 	    }
 	  else if (start < l->start

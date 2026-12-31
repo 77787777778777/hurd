@@ -36,6 +36,7 @@
 #include <mach/thread_switch.h>
 #include <mach/task_info.h>
 #include <mach/default_pager_types.h>
+#include <mach/gnumach.h>
 
 #include <pthread.h>
 #include <stddef.h>
@@ -486,6 +487,36 @@ paging_space_changed(void)
 
 		pthread_mutex_unlock(&kernel_room_lock);
 	}
+}
+
+/*
+ * Return whether a new page of an external object, such as a file in a
+ * tmpfs, would have to stay in memory which others need.  We have no room for
+ * it, and most of the memory is taken.  Without this a large file would leave
+ * none at all, and the kernel would terminate one program after the other to
+ * no avail, because the file is still there.
+ */
+static boolean_t
+memory_is_short(void)
+{
+	vm_statistics_data_t		stats;
+	vm_cache_statistics_data_t	cache;
+	vm_size_t			enough;
+
+	if (__atomic_load_n(&paging_space_free, __ATOMIC_SEQ_CST) >= ROOM_LOW)
+		return FALSE;
+
+	if (vm_statistics(mach_task_self(), &stats) != KERN_SUCCESS)
+		return FALSE;
+	enough = ((vm_size_t) stats.free_count + stats.active_count
+		  + stats.inactive_count + stats.wire_count) / 8;
+	if (stats.free_count >= enough)
+		return FALSE;
+
+	/* The kernel can also take back the pages which it has cached for
+	   file systems.  It does not count those of external objects there.  */
+	return vm_cache_statistics(mach_task_self(), &cache) == KERN_SUCCESS
+	       && (vm_size_t) stats.free_count + cache.cache_count < enough;
 }
 
 /*
@@ -1717,6 +1748,7 @@ ok:
 #define	PAGER_SUCCESS	0
 #define	PAGER_ABSENT	1
 #define	PAGER_ERROR	2
+#define	PAGER_NO_ROOM	3
 
 /*
  * Read data from a default pager.  Addr is the address of a buffer
@@ -1753,6 +1785,9 @@ default_read(dpager_t	ds,
 	block = pager_read_offset(ds, offset);
 	if ( no_block(block) ) {
 	    if (external) {
+		if (memory_is_short())
+		    return (PAGER_NO_ROOM);
+
 		/* 
 		 * An external object is requesting unswapped data,
 		 * zero fill the page and return.
@@ -2665,6 +2700,14 @@ ddprintf ("seqnos_memory_object_data_request <%p>: pager_port_unlock: <%p>[s:%d,
 			reply_to,
 			offset,
 			vm_page_size);
+		break;
+
+	    case PAGER_NO_ROOM:
+		(void) memory_object_data_error(
+			reply_to,
+			offset,
+			vm_page_size,
+			KERN_RESOURCE_SHORTAGE);
 		break;
 
 	    case PAGER_ERROR:

@@ -1285,10 +1285,15 @@ dev_sync (int wait)
   if (err)
     return err;
 
-  if (!output_buffer || phys_device == MACH_PORT_NULL)
+  if (!output_buffer)
     return 0;
 
-  while (buffer_readable (output_buffer) >= dev_blksize)
+  /* A piece which the device has got but not answered counts too: when the
+     device is closed, the kernel throws away what it has not taken yet.
+     The device can also go away while we wait.  */
+  while (phys_device != MACH_PORT_NULL
+	 && (output_pending || npending_output > 0
+	     || buffer_readable (output_buffer) >= dev_blksize))
     {
       err = start_output (! wait);
       if (err)

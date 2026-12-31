@@ -197,6 +197,15 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 
 	  our_buf = 1;
 	}
+      else
+	{
+	  /* BUF is the directory map the lookup scanned; its parent
+	     directory DP is locked by the lookup, and DIRNODE below
+	     has to name it when the node is written later (write_node
+	     needs the field).  */
+	  dp = diskfs_cached_ifind (vk.dir_inode);
+	  assert_backtrace (dp);
+	}
       
       dr = (struct dirrect *) (buf + vk.dir_offset);
     }

@@ -78,6 +78,12 @@ netfs_S_fsys_getroot (struct netfs_control *pt,
 			       _netfs_translator_callback1,
 			       _netfs_translator_callback2,
 			       do_retry, retry_name, retry_port);
+
+      /* The translator has got a right to DOTDOT of its own.  The one that
+	 came with this call is ours if the call succeeds.  */
+      if (!err && dotdot != MACH_PORT_NULL)
+	mach_port_deallocate (mach_task_self (), dotdot);
+
       if (err != ENOENT)
 	{
 	  pthread_mutex_unlock (&netfs_root_node->lock);

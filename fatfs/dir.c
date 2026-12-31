@@ -608,14 +608,30 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
                       struct dirstat *ds, struct protid *cred)
 {
   struct dirrect *new;
+  unsigned char field[11];
+  unsigned char reserved = 0;
   int namelen = strlen (name);
   int needed = FAT_DIR_RECORDS (namelen);
+  int is_dot = (!strcmp (name, ".") || !strcmp (name, ".."));
   error_t err;
   loff_t oldsize = 0;
 
   assert_backtrace (ds->type == CREATE);
 
   assert_backtrace (!diskfs_readonly);
+
+  /* How the name goes into the 11-byte field of the entry.  */
+  if (is_dot)
+    memcpy (field, name[1] == '.' ? FAT_DIR_NAME_DOTDOT : FAT_DIR_NAME_DOT, 11);
+  else
+    {
+      err = fat_from_unix_filename ((char *) field, name, namelen, &reserved);
+      if (err)
+	{
+	  dirstat_unmap (ds);
+	  return err;
+	}
+    }
 
   dp->dn_set_mtime = 1;
 
@@ -669,8 +685,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   /* NEW points to the directory entry being written.  Now fill in the
      data.  */
 
-  memcpy (new->name, "           ", 11);
-  memcpy (new->name, name, namelen % 11); /* XXX */
+  memcpy (new->name, field, 11);
 
   write_word (new->first_cluster_low, np->dn->start_cluster & 0xffff);
   write_word (new->first_cluster_high, np->dn->start_cluster >> 16);
@@ -987,7 +1002,7 @@ diskfs_get_directs (struct node *dp,
 
       /* See if there's room to hold this one.  */
       
-      fat_to_unix_filename ((const char *) ep->name, name);
+      fat_to_unix_filename ((const char *) ep->name, ep->reserved, name);
       namlen = strlen(name);
 
       /* Perhaps downcase it?  */

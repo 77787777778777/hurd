@@ -129,7 +129,9 @@ void flush_node_pager (struct node *node);
 void write_all_disknodes (void);
 
 error_t fat_get_next_cluster (cluster_t cluster, cluster_t *next_cluster);
-void fat_to_unix_filename (const char *, char *);
+error_t fat_from_unix_filename (char *fn, const char *un, int ul,
+				unsigned char *reserved);
+void fat_to_unix_filename (const char *, unsigned char, char *);
 
 error_t diskfs_cached_lookup_in_dirbuf (int cache_id, struct node **npp,
 					vm_address_t buf);

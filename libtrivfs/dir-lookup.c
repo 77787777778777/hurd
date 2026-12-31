@@ -49,16 +49,17 @@ trivfs_S_dir_lookup (struct trivfs_protid *cred,
 
   /* Validate permissions */
   if (! trivfs_check_access_hook)
-    file_check_access (cred->realnode, &perms);
+    err = file_check_access (cred->realnode, &perms);
   else
-    (*trivfs_check_access_hook) (cred->po->cntl, cred->user,
-				 cred->realnode, &perms);
+    err = (*trivfs_check_access_hook) (cred->po->cntl, cred->user,
+				       cred->realnode, &perms);
+  if (err)
+    return err;
   if ((flags & (O_READ|O_WRITE|O_EXEC) & perms)
       != (flags & (O_READ|O_WRITE|O_EXEC)))
     return EACCES;
 
   /* Execute the open */
-  err = 0;
   if (trivfs_check_open_hook)
     err = (*trivfs_check_open_hook) (cred->po->cntl, cred->user, flags);
   if (!err)
@@ -69,20 +70,17 @@ trivfs_S_dir_lookup (struct trivfs_protid *cred,
       if (err)
 	return err;
 
-      err = trivfs_open (cred->po->cntl, user, flags,
-			 cred->realnode, &newcred);
+      err = mach_port_mod_refs (mach_task_self (), cred->realnode,
+				MACH_PORT_RIGHT_SEND, +1);
+      if (!err)
+	{
+	  err = trivfs_open (cred->po->cntl, user, flags,
+			     cred->realnode, &newcred);
+	  if (err)
+	    mach_port_deallocate (mach_task_self (), cred->realnode);
+	}
       if (err)
 	iohelp_free_iouser (user);
-      else
-	{
-	  err = mach_port_mod_refs (mach_task_self (), cred->realnode,
-				    MACH_PORT_RIGHT_SEND, +1);
-	  if (err)
-	    {
-	      iohelp_free_iouser (user);
-	      ports_port_deref (newcred);
-	    }
-	}
     }
   if (err)
     return err;

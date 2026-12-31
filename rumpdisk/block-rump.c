@@ -324,8 +324,10 @@ rumpdisk_device_open (mach_port_t reply_port, mach_msg_type_name_t reply_port_ty
   fd = rump_sys_open (dev_name, dev_mode_to_rump_mode (mode));
   if (fd < 0)
     {
+      err = rump_errno2host (errno);
       pthread_rwlock_unlock (&rumpdisk_rwlock);
-      return rump_errno2host (errno);
+      /* ENOENT: rump makes nodes only for the first units of each driver.  */
+      return err == ENXIO || err == ENOENT ? D_NO_SUCH_DEVICE : err;
     }
 
   ret = rump_sys_ioctl (fd, DIOCGSECTORSIZE, &block_size);

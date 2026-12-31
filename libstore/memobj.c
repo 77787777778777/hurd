@@ -237,8 +237,9 @@ memobj_read (struct store *store,
     {
       *len = amount;
       *buf = 0;
+      /* ADDR is in bytes already (shifted above).  */
       return vm_map (mach_task_self (), (vm_address_t *) buf, amount,
-		     0, 1, store->port, addr << store->log2_block_size, 0,
+		     0, 1, store->port, addr, 0,
 		     VM_PROT_READ, VM_PROT_ALL, VM_INHERIT_NONE);
     }
   else
@@ -269,8 +270,11 @@ memobj_write (struct store *store,
 	      const void *buf, size_t len, size_t *amount)
 {
   *amount = len;
+  /* The fault handler of GNU Mach asks for reading and writing on a
+     write fault, so a window to copy into must allow both, as
+     libdiskfs does for its copies through a pager.  */
   return memobj_memcpy (store->port, addr << store->log2_block_size,
-			(void *) buf, amount, VM_PROT_WRITE);
+			(void *) buf, amount, VM_PROT_READ | VM_PROT_WRITE);
 }
 
 static error_t

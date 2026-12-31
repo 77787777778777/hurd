@@ -118,37 +118,3 @@ _ports_remove_notified_rpc (struct rpc_info *rpc)
       _ports_free_rpc_notifies = req;
     }
 }
-
-/* Undo ports_interrupt_self_on_notification.  An rpc that releases PORT
-   before it ends has to do this first: the name can stand for another port at
-   once.  If our request were still there, an rpc that wants to know WHAT about
-   the new port would not ask the kernel for it.  */
-void
-ports_ignore_notification (void *object, mach_port_t port, mach_msg_id_t what)
-{
-  struct port_info *pi = object;
-  struct rpc_info *rpc;
-  struct rpc_notify *req, **reqp;
-  thread_t thread = hurd_thread_self ();
-
-  pthread_mutex_lock (&_ports_lock);
-
-  for (rpc = pi->current_rpcs; rpc; rpc = rpc->next)
-    if (rpc->thread == thread)
-      break;
-  assert_backtrace (rpc);
-
-  for (reqp = &rpc->notifies; (req = *reqp); reqp = &req->next)
-    if (req->notify->port == port && req->notify->what == what)
-      {
-	remove_req (req);
-
-	/* Move REQ from the list of RPC to the free list.  */
-	*reqp = req->next;
-	req->next = _ports_free_rpc_notifies;
-	_ports_free_rpc_notifies = req;
-	break;
-      }
-
-  pthread_mutex_unlock (&_ports_lock);
-}

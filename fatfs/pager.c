@@ -752,6 +752,15 @@ pager_clear_user_data (struct user_pager_info *upi)
     diskfs_nrele_light (upi->node);
 }
 
+/* Whether somebody holds a hard reference to PAGER.  */
+static int
+pager_in_use (struct pager *pager)
+{
+  struct port_info *pi = (struct port_info *) pager;
+
+  return refcounts_hard_references (&pi->refcounts) != 0;
+}
+
 /* This will be called when the ports library wants to drop weak
    references.  The pager library creates no weak references itself.
    If the user doesn't either, then it's OK for this function to do
@@ -768,9 +777,15 @@ pager_dropweak (struct user_pager_info *upi)
 
   pager = diskfs_node_disknode (upi->node)->pager;
 
-  if (pager)
+  /* The last reference went before we got the lock, and diskfs_get_filemap
+     may have given the pager out again since, or another thread may have
+     been here meanwhile.  A pager which is in use has to stay the file's
+     pager: the kernel can have pages of it which are not on the disk yet,
+     and a second pager would not know of them.  When this new reference
+     goes, we are called again.  */
+  if (pager && pager_get_upi (pager) == upi
+      && ! pager_in_use (pager))
     {
-      assert_backtrace (pager_get_upi (pager) == upi);
       diskfs_node_disknode (upi->node)->pager = NULL;
       ports_port_deref_weak (pager);
     }

@@ -458,16 +458,9 @@ error_t
 ports_interrupt_self_on_notification (void *object,
 				      mach_port_t port, mach_msg_id_t what);
 
-/* Undo ports_interrupt_self_on_notification.  An rpc that releases PORT
-   before it ends has to do this first.  */
-void ports_ignore_notification (void *object, mach_port_t port,
-				mach_msg_id_t what);
-
 /* Some handy aliases.  */
 #define ports_interrupt_self_on_port_death(obj, port) \
   ports_interrupt_self_on_notification (obj, port, MACH_NOTIFY_DEAD_NAME)
-#define ports_ignore_port_death(obj, port) \
-  ports_ignore_notification (obj, port, MACH_NOTIFY_DEAD_NAME)
 
 /* Interrupt any rpcs on OBJECT that have requested such.  */
 void ports_interrupt_notified_rpcs (void *object, mach_port_t port,

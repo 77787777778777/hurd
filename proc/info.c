@@ -34,6 +34,7 @@
 
 #include "proc.h"
 #include "process_S.h"
+#include "limitedmsg_U.h"
 
 /* Returns true if PROC1 has `owner' privileges over PROC2 (and can thus get its
    task port &c).  In the usual case, this checks that PROC1 already has all
@@ -505,6 +506,8 @@ S_proc_getprocinfo (struct proc *callerp,
   task_t task;			/* P's task port.  */
   mach_port_t msgport;		/* P's msgport, or MACH_PORT_NULL if none.  */
   int owned;
+  int task_ref = 0, msgport_ref = 0;
+  int waits_gave_up = 0;
 
   /* No need to check CALLERP here; we don't use it. */
 
@@ -592,16 +595,61 @@ S_proc_getprocinfo (struct proc *callerp,
   check_msgport_death (p);
   msgport = p->p_msgport;
 
+  /* We use the task port and the message port after giving GLOBAL_LOCK up,
+     and P may be reaped meanwhile and give its names back.  Keep references
+     of our own until the end of this call.  */
+  if (MACH_PORT_VALID (task))
+    {
+      err = mach_port_mod_refs (mach_task_self (), task,
+				MACH_PORT_RIGHT_SEND, 1);
+      if (err == KERN_INVALID_RIGHT)
+	/* The name of the task died.  A new task may have its name by now;
+	   task_threads would give ESRCH for the old one, do the same.  */
+	return ESRCH;
+      if (err)
+	return err;
+      task_ref = 1;
+    }
+  if (MACH_PORT_VALID (msgport))
+    {
+      err = mach_port_mod_refs (mach_task_self (), msgport,
+				MACH_PORT_RIGHT_SEND, 1);
+      if (err == KERN_INVALID_RIGHT)
+	{
+	  /* The message port died since check_msgport_death checked it.
+	     Give the dead name back and go on as if the process had no
+	     message port.  */
+	  mach_port_deallocate (mach_task_self (), msgport);
+	  p->p_msgport = MACH_PORT_NULL;
+	  p->p_deadmsg = 1;
+	  msgport = MACH_PORT_NULL;
+	}
+      else if (err)
+	{
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
+	  return err;
+	}
+      else
+	msgport_ref = 1;
+    }
+
   if (*flags & PI_FETCH_THREAD_DETAILS)
     *flags |= PI_FETCH_THREADS;
 
   if (*flags & PI_FETCH_THREADS)
     {
-      err = task_threads (p->p_task, &thds, &nthreads);
+      err = task_threads (task, &thds, &nthreads);
       if (err == MACH_SEND_INVALID_DEST)
 	err = ESRCH;
       if (err)
-	return err;
+	{
+	  if (msgport_ref)
+	    mach_port_deallocate (mach_task_self (), msgport);
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
+	  return err;
+	}
     }
   else
     nthreads = 0;
@@ -622,6 +670,10 @@ S_proc_getprocinfo (struct proc *callerp,
 		mach_port_deallocate (mach_task_self (), thds[i]);
 	      munmap (thds, nthreads * sizeof (thread_t));
 	    }
+	  if (msgport_ref)
+	    mach_port_deallocate (mach_task_self (), msgport);
+	  if (task_ref)
+	    mach_port_deallocate (mach_task_self (), task);
 	  return err;
 	}
       pi_alloced = 1;
@@ -766,10 +818,30 @@ S_proc_getprocinfo (struct proc *callerp,
 	    {
 	      string_t desc;
 	      size_t desc_len;
+	      error_t werr;
 
-	      if (msg_report_wait (msgport, thds[i],
-				   desc, &pi->threadinfos[i].rpc_block))
-		desc[0] = '\0'; /* Don't know.  */
+	      if (waits_gave_up)
+		{
+		  desc[0] = '\0';
+		  pi->threadinfos[i].rpc_block = 0;
+		}
+	      else
+		{
+		  werr = limited_msg_report_wait (msgport, thds[i], desc,
+						  &pi->threadinfos[i].rpc_block);
+		  if (werr)
+		    {
+		      desc[0] = '\0'; /* Don't know.  */
+		      pi->threadinfos[i].rpc_block = 0;
+		      if (werr == MACH_SEND_TIMED_OUT
+			  || werr == MACH_RCV_TIMED_OUT)
+			/* The process did not take the question or did not
+			   answer: do not ask it for another thread in this
+			   call, or a process with many threads would hold us
+			   for as many seconds.  */
+			waits_gave_up = 1;
+		    }
+		}
 
 	      /* See how long DESC is, being sure not to barf if it's
 		 unterminated (string_t's are fixed length).  */
@@ -824,6 +896,11 @@ S_proc_getprocinfo (struct proc *callerp,
 
   /* Reacquire GLOBAL_LOCK to make the central locking code happy.  */
   pthread_mutex_lock (&global_lock);
+
+  if (msgport_ref)
+    mach_port_deallocate (mach_task_self (), msgport);
+  if (task_ref)
+    mach_port_deallocate (mach_task_self (), task);
 
   return err;
 }

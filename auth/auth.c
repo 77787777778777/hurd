@@ -362,7 +362,6 @@ S_auth_user_authenticate (struct authhandle *userauth,
       /* Extract the port.  */
       *newport = u.passthrough;
       *newporttype = MACH_MSG_TYPE_MOVE_SEND;
-      ports_ignore_port_death (userauth, rendezvous);
       mach_port_deallocate (mach_task_self (), rendezvous);
     }
 
@@ -474,7 +473,6 @@ S_auth_server_authenticate (struct authhandle *serverauth,
     return err;
 
   ports_port_deref (user);
-  ports_ignore_port_death (serverauth, rendezvous);
   mach_port_deallocate (mach_task_self (), rendezvous);
   return MIG_NO_REPLY;
 }

@@ -29,13 +29,15 @@ include ../Makeconf
 
 $(SRCS:.c=): %: %.o
 
-authintr: auth_requestUser.o
-authintr.o: auth_request_U.h
+freshimage: ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 pagercontrol: ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+machdevopen: ../libmachdev/libmachdev.a ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+pagergrow: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+libpager-libsubst = ../libpager/libpager.a
+pagergrow.o: memory_object_U.h
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
-freshimage: ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 pagerref: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
   -Wl,--wrap=_pager_S_memory_object_init \
@@ -43,8 +45,7 @@ pagerref-LDFLAGS = -Wl,--wrap=pthread_setcancelstate \
   -Wl,--wrap=_pager_S_memory_object_data_return
 libpager-libsubst = ../libpager/libpager.a
 pagerref.o: memory_object_U.h
-pagergrow: memory_objectUser.o ../libpager/libpager.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
-pagergrow.o: memory_object_U.h
+memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
 trivfserr: ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 # The linker can only change the calls of a static library.
 libtrivfs-libsubst = ../libtrivfs/libtrivfs.a
@@ -53,3 +54,5 @@ trivfserr-LDFLAGS = $(foreach f, \
 	mach_port_destroy ports_create_port iohelp_dup_iouser \
 	iohelp_create_complex_iouser iohelp_reauth file_check_access \
 	io_restrict_auth io_stat file_utimens file_utimes,-Wl,--wrap=$(f))
+authintr: auth_requestUser.o
+authintr.o: auth_request_U.h

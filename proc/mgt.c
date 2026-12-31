@@ -310,9 +310,9 @@ S_proc_child (struct proc *parentp,
 	 it for us. */
     }
   else if (childp->p_msgport != MACH_PORT_NULL)
-    nowait_msg_proc_newids (childp->p_msgport, childp->p_task,
-			    childp->p_parent->p_pid, childp->p_pgrp->pg_pgid,
-			    !childp->p_pgrp->pg_orphcnt);
+    send_newids (childp->p_msgport, childp->p_task,
+		childp->p_parent->p_pid, childp->p_pgrp->pg_pgid,
+		!childp->p_pgrp->pg_orphcnt);
   childp->p_parentset = 1;
 
   /* Deliver any alert deferred while parked under init. */
@@ -629,38 +629,66 @@ S_proc_dostop (struct proc *p,
 {
   thread_t threadbuf[2], *threads = threadbuf;
   mach_msg_type_number_t nthreads = sizeof (threadbuf) / sizeof (thread_t);
+  task_t task;
   int i;
+  int got_threads = 0;
   error_t err;
 
   if (!p)
     return EOPNOTSUPP;
 
-  err = task_suspend (p->p_task);
-  if (err)
-    return err;
-  err = task_threads (p->p_task, &threads, &nthreads);
-  if (err)
-    {
-      task_resume (p->p_task);
-      return err;
-    }
-  /* We can not compare the thread ports with CONTTHREAD, as CONTTHREAD
-     might be a proxy port (for example in rpctrace).  For this reason
-     we suspend all threads and then resume  CONTTHREAD.  */
-  for (i = 0; i < nthreads; i++)
-    {
-      if (threads[i] != contthread)
-	thread_suspend (threads[i]);
-      mach_port_deallocate (mach_task_self (), threads[i]);
-    }
-  if (threads != threadbuf)
-    munmap (threads, nthreads * sizeof (thread_t));
-  err = task_resume (p->p_task);
+  /* Stopping the task means waiting until all of its threads have stopped.
+     A thread may have to wait for another server to finish what it was
+     doing before it can stop, this server too; so global_lock must not be
+     held while we wait.  We need only the task's port, and a reference of
+     our own keeps it while the lock is open.  */
+
+  task = p->p_task;
+  err = mach_port_mod_refs (mach_task_self (), task,
+			    MACH_PORT_RIGHT_SEND, 1);
   if (err)
     return err;
 
-  mach_port_deallocate (mach_task_self (), contthread);
-  return 0;
+  pthread_mutex_unlock (&global_lock);
+
+  err = task_suspend (task);
+  if (! err)
+    {
+      err = task_threads (task, &threads, &nthreads);
+      if (! err)
+	{
+	  got_threads = 1;
+	  /* We can not compare the thread ports with CONTTHREAD, as CONTTHREAD
+	     might be a proxy port (for example in rpctrace).  For this reason
+	     we suspend all threads and then resume  CONTTHREAD.  */
+	  for (i = 0; i < nthreads; i++)
+	    if (threads[i] != contthread)
+	      thread_suspend (threads[i]);
+	}
+
+      /* Take the suspension back, also when the threads could not be
+	 named: the task must not stay suspended because of us.  */
+      {
+	error_t resume_err = task_resume (task);
+	if (! err)
+	  err = resume_err;
+      }
+    }
+
+  pthread_mutex_lock (&global_lock);
+
+  /* Give back every port we have, in every way out.  */
+  if (got_threads)
+    for (i = 0; i < nthreads; i++)
+      mach_port_deallocate (mach_task_self (), threads[i]);
+  if (threads != threadbuf)
+    munmap (threads, nthreads * sizeof (thread_t));
+  mach_port_deallocate (mach_task_self (), task);
+  /* The continuation thread goes with the request when the call fails:
+     a routine keeps what came in the request only when it returns success. */
+  if (! err)
+    mach_port_deallocate (mach_task_self (), contthread);
+  return err;
 }
 
 /* Clean state of E before it is deallocated */
@@ -1200,17 +1228,17 @@ process_has_exited (struct proc *p)
       for (tp = p->p_ochild; tp->p_sib; tp = tp->p_sib)
 	{
 	  if (tp->p_msgport != MACH_PORT_NULL)
-	    nowait_msg_proc_newids (tp->p_msgport, tp->p_task,
-				    1, tp->p_pgrp->pg_pgid,
-				    !tp->p_pgrp->pg_orphcnt);
+	    send_newids (tp->p_msgport, tp->p_task,
+			1, tp->p_pgrp->pg_pgid,
+			!tp->p_pgrp->pg_orphcnt);
 	  tp->p_parent = reparent_to;
 	  if (tp->p_dead)
 	    isdead = 1;
 	}
       if (tp->p_msgport != MACH_PORT_NULL)
-	nowait_msg_proc_newids (tp->p_msgport, tp->p_task,
-				1, tp->p_pgrp->pg_pgid,
-				!tp->p_pgrp->pg_orphcnt);
+	send_newids (tp->p_msgport, tp->p_task,
+		    1, tp->p_pgrp->pg_pgid,
+		    !tp->p_pgrp->pg_orphcnt);
       tp->p_parent = reparent_to;
       if (tp->p_dead)
 	isdead = 1;

@@ -22,6 +22,7 @@
 #include <string.h>
 #include <maptime.h>
 #include <mach.h>
+#include <hurd.h>
 #include <pthread.h>
 #include <stdio.h>
 
@@ -76,7 +77,7 @@ kick_timer_thread (void)
   while (!timer_thread)
     swtch_pri (0);
 
-  if (timer_thread != mach_thread_self ())
+  if (timer_thread != hurd_thread_self ())
     {
       thread_suspend (timer_thread);
       thread_abort (timer_thread);

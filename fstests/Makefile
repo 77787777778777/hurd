@@ -30,6 +30,7 @@ include ../Makeconf
 $(SRCS:.c=): %: %.o
 
 cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+machdevopen: ../libmachdev/libmachdev.a ../libtrivfs/libtrivfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a

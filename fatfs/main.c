@@ -239,6 +239,12 @@ main (int argc, char **argv)
 
   fetch_root ();
 
+  /* The root directory has no "." and ".." entries; its link count is
+     the number of its directory entries that name directories plus
+     two.  Its map cannot be made before diskfs_root_node is set.  */
+  diskfs_root_node->dn_stat.st_nlink =
+    fat_count_subdirs (diskfs_root_node) + 2;
+
   diskfs_startup_diskfs (bootstrap, 0);
 
   pthread_exit (NULL);

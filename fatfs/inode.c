@@ -128,6 +128,59 @@ diskfs_new_hardrefs (struct node *np)
   allow_pager_softrefs (np);
 }
 
+/* Count the directory entries of NP that name directories (the
+   entries for "." and ".." among them, for the root two more).  This
+   is the link count of a directory on FAT, as Linux counts it in
+   fat_subdirs.  NP's size and cluster chain must be set, and no lock
+   that its pager needs may be held.  */
+int
+fat_count_subdirs (struct node *np)
+{
+  memory_object_t memobj;
+  vm_address_t buf = 0;
+  vm_size_t buflen;
+  vm_offset_t off;
+  int count = 0;
+  error_t err;
+
+  if (np->dn_stat.st_size < FAT_DIR_REC_LEN)
+    return 0;
+
+  memobj = diskfs_get_filemap (np, VM_PROT_READ);
+  if (memobj == MACH_PORT_NULL)
+    return 0;
+
+  buflen = round_page (np->dn_stat.st_size);
+  err = vm_map (mach_task_self (), &buf, buflen, 0, 1, memobj, 0, 0,
+		VM_PROT_READ, VM_PROT_READ, 0);
+  mach_port_deallocate (mach_task_self (), memobj);
+  if (err)
+    return 0;
+
+  err = diskfs_catch_exception ();
+  if (!err)
+    {
+      for (off = 0; off + FAT_DIR_REC_LEN <= np->dn_stat.st_size;
+	   off += FAT_DIR_REC_LEN)
+	{
+	  struct dirrect *entry = (struct dirrect *) (buf + off);
+
+	  if ((char) entry->name[0] == FAT_DIR_NAME_LAST)
+	    break;
+	  if ((char) entry->name[0] == FAT_DIR_NAME_DELETED)
+	    continue;
+	  if (entry->attribute & FAT_DIR_ATTR_LABEL)
+	    continue;
+	  if (entry->attribute & FAT_DIR_ATTR_DIR)
+	    count++;
+	}
+      diskfs_end_catch_exception ();
+    }
+
+  munmap ((caddr_t) buf, buflen);
+  return count;
+}
+
 /* The user must define this function if she wants to use the node
    cache.  Read stat information out of the on-disk node.  */
 error_t
@@ -271,6 +324,12 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   st->st_blocks = (st->st_size - 1) / bytes_per_sector + 1;
 
   pthread_rwlock_unlock (&np->dn->dirent_lock);
+
+  if (S_ISDIR (st->st_mode) && diskfs_root_node != 0)
+    /* The number of directory entries that name directories; for the
+       root two more, since it has no "." and ".." entries.  */
+    st->st_nlink = fat_count_subdirs (np)
+      + (np == diskfs_root_node ? 2 : 0);
 
   if (our_buf && buf)
     munmap ((caddr_t) buf, buflen);

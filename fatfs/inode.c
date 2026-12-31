@@ -420,14 +420,22 @@ write_node (struct node *np)
       dp = np->dn->dirnode;
       assert_backtrace (dp);
 
-      pthread_mutex_lock (&dp->lock);
+      /* No lock on the directory is taken, and none is needed.  The
+	 place of the entry (its key) is changed only in direnter_hard
+	 and dirrewrite_hard, and there NP is locked by the caller; a
+	 pager is made under node_to_page_lock; a directory cannot
+	 shrink while a child has it as DIRNODE, for the child holds a
+	 reference to it; different entries are different bytes.  The
+	 order also has to be this: with the lock here, a lookup (DP
+	 locked, waiting for nodecache_lock) and
+	 diskfs_try_dropping_softrefs (nodecache_lock held for writing,
+	 calling diskfs_node_update) wait for one another.  */
 
       /* Map in the directory contents. */
       memobj = diskfs_get_filemap (dp, prot);
 
       if (memobj == MACH_PORT_NULL)
 	{
-	  pthread_mutex_unlock (&dp->lock);
 	  /* FIXME: We shouldn't ignore this error.  */
 	  return;
 	}
@@ -438,7 +446,6 @@ write_node (struct node *np)
       mach_port_deallocate (mach_task_self (), memobj);
       if (err)
         {
-          pthread_mutex_unlock (&dp->lock);
           error (1, err, "Could not map memory");
         }
 
@@ -459,7 +466,6 @@ write_node (struct node *np)
       np->dn_stat_dirty = 0;
 
       munmap ((caddr_t) buf, buflen);
-      pthread_mutex_unlock (&dp->lock);
     }
 }
 

@@ -1,0 +1,10 @@
+/* Private presentation of msg.defs for proc with a limit of a second for
+   sending the question and for the answer.  */
+
+#define msg limitedmsg
+
+#define USERPREFIX limited_
+
+#define MSG_IMPORTS waittime 1000; msgoption MACH_SEND_TIMEOUT;
+
+#include <hurd/msg.defs>

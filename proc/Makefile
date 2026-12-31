@@ -41,4 +41,4 @@ mutated_ourmsg_U.h: ourmsg_U.h
 
 # The stubs call __mach_msg; msg_limit_mach_msg destroys the rights which a
 # timed out send gave back.
-limitedmsgUser.o: CPPFLAGS += -D__mach_msg=msg_limit_mach_msg -include $(top_srcdir)/libps/msg-limit.h
+ourmsgUser.o limitedmsgUser.o: CPPFLAGS += -D__mach_msg=msg_limit_mach_msg -include $(top_srcdir)/libps/msg-limit.h

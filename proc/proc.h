@@ -229,5 +229,7 @@ void initialize_version_info (void);
 
 void send_signal (mach_port_t, int, int, mach_port_t);
 
+void send_newids (mach_port_t, mach_port_t, pid_t, pid_t, int);
+
 
 #endif

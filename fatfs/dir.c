@@ -755,8 +755,14 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
     fat_from_epoch (new->write_date, new->write_time, &mtime);
   }
 
-  write_word (new->first_cluster_low, np->dn->start_cluster & 0xffff);
-  write_word (new->first_cluster_high, np->dn->start_cluster >> 16);
+  /* ".." of a directory whose parent is the root has no cluster, also
+     on FAT32 where the root itself has one.  */
+  write_word (new->first_cluster_low,
+	      (is_dot && np == diskfs_root_node)
+	      ? 0 : np->dn->start_cluster & 0xffff);
+  write_word (new->first_cluster_high,
+	      (is_dot && np == diskfs_root_node)
+	      ? 0 : np->dn->start_cluster >> 16);
   write_dword (new->file_size, is_dir ? 0 : np->dn_stat.st_size);
 
   /* Mark the directory inode has having been written.  */
@@ -865,8 +871,12 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
 
   /* The entry now names NP: its clusters, size, attribute and time
      have to be NP's.  A directory keeps a file size of zero.  */
-  write_word (ds->entry->first_cluster_low, np->dn->start_cluster & 0xffff);
-  write_word (ds->entry->first_cluster_high, np->dn->start_cluster >> 16);
+  write_word (ds->entry->first_cluster_low,
+	      (is_dot && np == diskfs_root_node)
+	      ? 0 : np->dn->start_cluster & 0xffff);
+  write_word (ds->entry->first_cluster_high,
+	      (is_dot && np == diskfs_root_node)
+	      ? 0 : np->dn->start_cluster >> 16);
   write_dword (ds->entry->file_size, is_dir ? 0 : np->dn_stat.st_size);
   ds->entry->attribute = is_dir ? FAT_DIR_ATTR_DIR : FAT_DIR_ATTR_ARCHIVE;
   if (mtime != 0)

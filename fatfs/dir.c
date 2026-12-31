@@ -584,8 +584,10 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
 	}
       else
 	{
-	  struct vi_key vk = vi_key (dp->dn->inode);
-	  *inum = vk.dir_inode;
+	  struct node *parent = dp->dn->dirnode;
+
+	  assert_backtrace (parent);
+	  *inum = parent->cache_id;
 	}
     }
   else

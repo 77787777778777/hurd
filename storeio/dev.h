@@ -103,7 +103,8 @@ static inline int
 dev_is_readonly (const struct dev *dev)
 {
   return storeio_stat.readonly || (dev->store && (dev->store->flags
-                                                  & STORE_READONLY));
+                                                  & (STORE_READONLY
+                                                     | STORE_HARD_READONLY)));
 }
 
 /* Called with DEV->lock held.  Initialize the DEV struct.  */

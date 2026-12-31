@@ -33,3 +33,6 @@ cancelearly: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihas
 portlife: ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 nodeerr: ../libfshelp/libfshelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
 memstore: memstore.o ../libstore/libstore.a ../libshouldbeinlibc/libshouldbeinlibc.a
+
+netgoaway: ../libnetfs/libnetfs.a ../libfshelp/libfshelp.a ../libiohelp/libiohelp.a ../libports/libports.a ../libihash/libihash.a ../libshouldbeinlibc/libshouldbeinlibc.a
+netgoaway-LDLIBS = -lpthread

@@ -101,41 +101,41 @@ diskfs_create_node (struct node *dir,
 	  np->dn_stat.st_nlink = 0;
 	  np->dn_set_ctime = 1;
 	  diskfs_nput (np);
+	  *newnode = NULL;
+	  return err;
 	}
 
       /* For fatfs the "." and ".." directory entries should be
 	 created after the directory was created and not before the
 	 directory was created.  */
       if (S_ISDIR (mode))
-	err = diskfs_init_dir (np, dir, cred);
-
-      if (err)
 	{
-	  struct dirstat *ds = alloca (diskfs_dirstat_size);
-	  struct node *foo;
-	  /* Keep old error intact.  */
-	  error_t err;
-
-	  np->dn_stat.st_nlink = 0;
-
-	  err = diskfs_lookup (dir, name, REMOVE, &foo, ds, cred);
+	  err = diskfs_init_dir (np, dir, cred);
 	  if (err)
 	    {
-	      /* The new node couldn't be removed, we have a big
-		 problem now.  */
-	      *newnode = NULL;
-	      return err;
-	    }
+	      struct dirstat *ds = alloca (diskfs_dirstat_size);
+	      struct node *entered;
 
-	  err = diskfs_dirremove (dir, foo, name, ds);
-	  if (err)
-	    {
-	      diskfs_nput (np);
+	      /* Take the entry away again.  The lookup locks the node that it
+		 finds, and that is NP.  Nobody else can find it meanwhile,
+		 for DIR is locked.  */
+	      np->dn_stat.st_nlink = 0;
+	      pthread_mutex_unlock (&np->lock);
+
+	      if (diskfs_lookup (dir, name, REMOVE, &entered, ds, cred))
+		diskfs_drop_dirstat (dir, ds);
+	      else
+		{
+		  diskfs_dirremove (dir, entered, name, ds);
+		  diskfs_nput (entered);
+		}
+
+	      diskfs_nrele (np);
 	      *newnode = NULL;
 	      return err;
 	    }
 	}
-      
+
       diskfs_node_update (np, 1);
     }
   if (err)

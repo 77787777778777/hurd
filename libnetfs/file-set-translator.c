@@ -72,11 +72,14 @@ netfs_S_file_set_translator (struct protid *user,
 	{
 	  pthread_mutex_unlock (&np->lock);
 	  err = fsys_goaway (control, killtrans_flags);
+	  mach_port_deallocate (mach_task_self (), control);
 	  if (err && err != MIG_SERVER_DIED && err != MACH_SEND_INVALID_DEST)
 	    return err;
 	  err = 0;
 	  pthread_mutex_lock (&np->lock);
 	}
+      else if (control != MACH_PORT_NULL)
+	mach_port_deallocate (mach_task_self (), control);
     }
 
   if ((passive_flags & FS_TRANS_SET)

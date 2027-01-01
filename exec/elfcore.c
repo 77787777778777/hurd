@@ -19,6 +19,7 @@
    the Free Software Foundation, 675 Mass Ave, Cambridge, MA 02139, USA.  */
 
 #include <hurd.h>
+#include <hurd/sigpreempt.h>
 #include <elf.h>
 #include <link.h>
 #include <string.h>
@@ -241,6 +242,19 @@ extern process_t procserver;	/* crash.c */
 
 /* How much dump_core writes in one step.  */
 #define CORE_WRITE_CHUNK (4 * 1024 * 1024)
+
+/* Return how many of the SIZE bytes at DATA come before the first page which
+   cannot be read.  A file can be mapped beyond its end, for example.  */
+static size_t
+readable (const char *data, size_t size)
+{
+  size_t good = 0;
+  char byte;
+
+  while (good < size && hurd_safe_copyin (&byte, data + good, 1) == 0)
+    good += vm_page_size - (vm_address_t) (data + good) % vm_page_size;
+  return good < size ? good : size;
+}
 
 error_t
 dump_core (task_t task, file_t file, off_t corelimit,
@@ -696,13 +710,23 @@ dump_core (task_t task, file_t file, off_t corelimit,
 		      part = CORE_WRITE_CHUNK;
 		    if (corelimit >= 0 && ofs + part > corelimit)
 		      part = corelimit - ofs;
-		    err = io_write (file, data, part, ofs, &wrote);
-		    if (err)
-		      break;
-		    if (wrote == 0)
+		    part = readable (data, part);
+		    if (part > 0)
 		      {
-			err = EGRATUITOUS;
-			break;
+			err = io_write (file, data, part, ofs, &wrote);
+			if (! err && wrote == 0)
+			  err = EGRATUITOUS;
+			if (err)
+			  break;
+			wrote_any = 1;
+		      }
+		    else
+		      {
+			/* Leave a hole in the file for a page we can't
+			   read.  */
+			wrote = vm_page_size - (vm_address_t) data % vm_page_size;
+			if (wrote > left)
+			  wrote = left;
 		      }
 		    NOTE_PROGRESS ();
 		    ofs += wrote;
@@ -714,8 +738,9 @@ dump_core (task_t task, file_t file, off_t corelimit,
 
 		munmap ((void *) copied, copy_count);
 
-		if (left < copy_count)
-		  wrote_any = 1;
+		/* Without all its memory this is no core file.  */
+		if (err)
+		  goto out;
 	      }
 	    else if (err == MACH_SEND_INVALID_DEST)
 	      goto out;

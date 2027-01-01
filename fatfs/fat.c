@@ -545,13 +545,16 @@ fat_getcluster (struct node *node, cluster_t cluster, int create,
   return 0;
 }
 
-void
+/* Cut the cluster chain of NODE to CLUSTERS_TO_KEEP clusters and free the
+   others.  The caller holds NODE's alloc_lock for writing.
+   You must call this from inside diskfs_catch_exception.  */
+error_t
 fat_truncate_node (struct node *node, cluster_t clusters_to_keep)
 {
-  struct cluster_chain *next;
-  cluster_t count;
-  cluster_t offs;
-  cluster_t pos;
+  error_t err;
+  struct disknode *dn = node->dn;
+  struct cluster_chain *table, *cut;
+  cluster_t pos, end;
 
   /* The root dir of a FAT12/16 fs is of fixed size, while the root
      dir of a FAT32 fs must never decease to exist.  */
@@ -559,78 +562,61 @@ fat_truncate_node (struct node *node, cluster_t clusters_to_keep)
 	     || (fat_type == FAT32 && node == diskfs_root_node && clusters_to_keep == 0)));
 
   /* Expand the cluster chain, because we have to know the complete tail.  */
-  fat_extend_chain (node, FAT_EOC, 0);
-  if (clusters_to_keep == node->dn->length_of_chain)
-    return;
-  assert_backtrace (clusters_to_keep < node->dn->length_of_chain);
+  err = fat_extend_chain (node, FAT_EOC, 0);
+  if (err)
+    return err;
 
-  /* Truncation happens here.  */
-  next = node->dn->first;
-  if (clusters_to_keep == 0)
+  end = dn->length_of_chain;
+  if (clusters_to_keep >= end)
+    return 0;
+
+  /* TABLE is the last table that stays, CUT the first one that goes.  */
+  table = 0;
+  cut = dn->first;
+  for (pos = 0; pos < clusters_to_keep; pos += CLUSTERS_PER_TABLE)
     {
-      /* Deallocate the complete file.  */
-      node->dn->start_cluster = 0;
-      pos = count = offs = 0;
-      node->dn->last = 0;
+      table = cut;
+      cut = cut->next;
+    }
+
+  /* Truncation happens here.  The node forgets the clusters before they
+     become free, so that none is ever in two files.  */
+  if (table)
+    {
+      cluster_t last = (clusters_to_keep - 1) & (CLUSTERS_PER_TABLE - 1);
+
+      fat_write_next_cluster (table->cluster[last], FAT_EOC);
+      table->next = 0;
     }
   else
     {
-      count = (clusters_to_keep - 1) >> LOG2_CLUSTERS_PER_TABLE;
-      offs = (clusters_to_keep - 1) & (CLUSTERS_PER_TABLE - 1);
-      while (count-- > 0)
-	{
-	  assert_backtrace (next);
-
-	  /* This cluster is now the last cluster in the chain.  */
-	  if (count == 0)
-	    node->dn->last = next;
-
-	  next = next->next;
-	}
-      assert_backtrace (next);
-      fat_write_next_cluster (next->cluster[offs++], FAT_EOC);
-      pos = clusters_to_keep;
+      /* Deallocate the complete file.  */
+      dn->start_cluster = 0;
+      dn->first = 0;
     }
+  dn->last = table;
+  dn->length_of_chain = clusters_to_keep;
 
   /* Purge dangling clusters. If we die here, scandisk will have to
-     clean up the remains.  */
-  while (pos < node->dn->length_of_chain)
+     clean up the remains.  First the rest of the last table.  */
+  for (pos = clusters_to_keep;
+       pos < end && (pos & (CLUSTERS_PER_TABLE - 1)) != 0; pos++)
+    fat_write_next_cluster (table->cluster[pos & (CLUSTERS_PER_TABLE - 1)],
+			    FAT_FREE_CLUSTER);
+
+  /* Then the tables behind it, which are not used any more.  */
+  while (cut)
     {
-      if (offs == CLUSTERS_PER_TABLE)
-	{
-	  offs = 0;
-	  next = next->next;
-	  assert_backtrace (next);
-	}
-      fat_write_next_cluster(next->cluster[offs++], 0);
-      pos++;
-    }
- 
-  /* Free now unused tables.  (Could be done in one run with the above.)  */
-  next = node->dn->first;
-  if (clusters_to_keep != 0)
-    {
-      count = (clusters_to_keep - 1) >> LOG2_CLUSTERS_PER_TABLE;
-      offs = (clusters_to_keep - 1) & (CLUSTERS_PER_TABLE - 1);
-      while (count-- > 0)
-	{
-	  assert_backtrace (next);
-	  next = next->next;
-	}
-      assert_backtrace (next);
-      next = next->next;
-    }
-  while (next)
-    {
-      struct cluster_chain *next_next = next->next;
-      free (next);
-      next = next_next;
+      struct cluster_chain *next = cut->next;
+      cluster_t offs;
+
+      for (offs = 0; offs < CLUSTERS_PER_TABLE && pos < end; offs++, pos++)
+	fat_write_next_cluster (cut->cluster[offs], FAT_FREE_CLUSTER);
+      free (cut);
+      cut = next;
     }
 
-  if (clusters_to_keep == 0)
-    node->dn->first = 0;
-  
-  node->dn->length_of_chain = clusters_to_keep; 
+  return 0;
 }
 
 

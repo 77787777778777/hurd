@@ -69,9 +69,8 @@ _vi_new(vi_key_t key, ino_t *inode, inode_t *v_inode)
   int page = 0;
   int offset = 0;
 
-  while (table && (memcmp(&vi_zero_key, &table->vi[offset].key, sizeof(vi_key_t))
-		   || memcmp(&vi_zero_key, &table->vi[offset].key2,
-			     sizeof(vi_key_t))))
+  while (table && !(vi_key_equal (table->vi[offset].key, vi_zero_key)
+		    && vi_key_equal (table->vi[offset].key2, vi_zero_key)))
     {
       offset++;
       if (offset == TABLE_PAGE_SIZE)
@@ -122,7 +121,7 @@ vi_new(vi_key_t key, ino_t *inode, inode_t *v_inode)
 {
   error_t err;
 
-  assert_backtrace (memcmp(&vi_zero_key, &key, sizeof (vi_key_t)));
+  assert_backtrace (!vi_key_equal (key, vi_zero_key));
 
   pthread_spin_lock (&inode_table_lock);
   err = _vi_new(key, inode, v_inode);
@@ -176,13 +175,13 @@ vi_rlookup(vi_key_t key, ino_t *inode, inode_t *v_inode, int create)
   int page = 0;
   int offset = 0;
 
-  assert_backtrace (memcmp(&vi_zero_key, &key, sizeof (vi_key_t)));
+  assert_backtrace (!vi_key_equal (key, vi_zero_key));
 
   pthread_spin_lock (&inode_table_lock);
 
   while (table
-	 && memcmp(&table->vi[offset].key, &key, sizeof (vi_key_t))
-	 && memcmp(&table->vi[offset].key2, &key, sizeof (vi_key_t)))
+	 && !vi_key_equal (table->vi[offset].key, key)
+	 && !vi_key_equal (table->vi[offset].key2, key))
     {
       offset++;
       if (offset == TABLE_PAGE_SIZE)
@@ -235,7 +234,7 @@ vi_unplaced (vi_key_t key)
 {
   vi_key_t unplaced = { 0, 2 };
 
-  return memcmp (&key, &unplaced, sizeof (vi_key_t)) == 0;
+  return vi_key_equal (key, unplaced);
 }
 
 /* Put KEY into the virtual inode INODE: as its first key when it is
@@ -247,7 +246,7 @@ vi_enter (ino_t inode, vi_key_t key, int *first)
   struct v_inode *v;
   error_t err = 0;
 
-  assert_backtrace (memcmp (&vi_zero_key, &key, sizeof (vi_key_t)));
+  assert_backtrace (!vi_key_equal (key, vi_zero_key));
 
   pthread_spin_lock (&inode_table_lock);
   v = vi_at (inode);
@@ -255,7 +254,7 @@ vi_enter (ino_t inode, vi_key_t key, int *first)
     err = EINVAL;
   else if (vi_unplaced (v->key))
     {
-      if (memcmp (&v->key2, &vi_zero_key, sizeof (vi_key_t)))
+      if (!vi_key_equal (v->key2, vi_zero_key))
 	err = EINVAL;
       else
 	{
@@ -265,7 +264,7 @@ vi_enter (ino_t inode, vi_key_t key, int *first)
     }
   else
     {
-      if (memcmp (&v->key2, &vi_zero_key, sizeof (vi_key_t)))
+      if (!vi_key_equal (v->key2, vi_zero_key))
 	err = EINVAL;
       else
 	{
@@ -290,7 +289,7 @@ vi_leave (vi_key_t key, ino_t *inode, vi_key_t *new_key)
   if (new_key)
     *new_key = vi_zero_key;
 
-  assert_backtrace (memcmp (&vi_zero_key, &key, sizeof (vi_key_t)));
+  assert_backtrace (!vi_key_equal (key, vi_zero_key));
 
   pthread_spin_lock (&inode_table_lock);
 
@@ -298,10 +297,10 @@ vi_leave (vi_key_t key, ino_t *inode, vi_key_t *new_key)
     {
       struct v_inode *v = &table->vi[offset];
 
-      if (memcmp (&v->key, &key, sizeof (vi_key_t)) == 0)
+      if (vi_key_equal (v->key, key))
 	{
 	  *inode = (page << LOG2_TABLE_PAGE_SIZE) + offset + 1;
-	  if (memcmp (&v->key2, &vi_zero_key, sizeof (vi_key_t)))
+	  if (!vi_key_equal (v->key2, vi_zero_key))
 	    {
 	      if (new_key)
 		*new_key = v->key2;
@@ -318,8 +317,7 @@ vi_leave (vi_key_t key, ino_t *inode, vi_key_t *new_key)
 	    }
 	  break;
 	}
-      else if (memcmp (&v->key2, &vi_zero_key, sizeof (vi_key_t))
-	       && memcmp (&v->key2, &key, sizeof (vi_key_t)) == 0)
+      else if (vi_key_equal (v->key2, key))
 	{
 	  *inode = (page << LOG2_TABLE_PAGE_SIZE) + offset + 1;
 	  v->key2 = vi_zero_key;

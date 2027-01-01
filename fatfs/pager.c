@@ -36,7 +36,7 @@ struct pager_requests *file_pager_requests;
 /* Mapped image of the FAT.  */
 void *fat_image;
 
-pthread_spinlock_t node_to_page_lock = PTHREAD_SPINLOCK_INITIALIZER;
+pthread_mutex_t node_to_page_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #ifdef DONT_CACHE_MEMORY_OBJECTS
 #define MAY_CACHE 0
@@ -718,11 +718,11 @@ diskfs_file_update_error (struct node *node, int wait)
   struct pager *pager;
   error_t err = 0;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = node->dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -748,11 +748,11 @@ flush_node_pager (struct node *node)
   struct pager *pager;
   struct disknode *dn = node->dn;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -778,11 +778,11 @@ cut_node_pager (struct node *node, loff_t length)
   node->allocsize = round_cluster (length);
   pthread_rwlock_unlock (&dn->alloc_lock);
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -849,7 +849,7 @@ pager_dropweak (struct user_pager_info *upi)
   if (upi->type != FILE_DATA)
     return;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
 
   pager = diskfs_node_disknode (upi->node)->pager;
 
@@ -866,7 +866,7 @@ pager_dropweak (struct user_pager_info *upi)
       ports_port_deref_weak (pager);
     }
 
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 }
 
 /* Create the disk pager.  */
@@ -939,7 +939,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
 	  || S_ISREG (node->dn_stat.st_mode)
 	  || (S_ISLNK (node->dn_stat.st_mode)));
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
 
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
@@ -954,7 +954,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
                                   MAY_CACHE, MEMORY_OBJECT_COPY_DELAY, 0);
       if (pager == NULL)
         {
-          pthread_spin_unlock (&node_to_page_lock);
+          pthread_mutex_unlock (&node_to_page_lock);
           return MACH_PORT_NULL;
         }
       upi = pager_get_upi (pager);
@@ -968,7 +968,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
       ports_port_ref_weak (pager);
     }
 
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (prot & VM_PROT_WRITE)
     right = ports_get_send_right (pager);
@@ -989,11 +989,11 @@ drop_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = node->dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     pager_change_attributes (pager, 0, MEMORY_OBJECT_COPY_DELAY, 0);
@@ -1008,11 +1008,11 @@ allow_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = node->dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     pager_change_attributes (pager, 1, MEMORY_OBJECT_COPY_DELAY, 0);

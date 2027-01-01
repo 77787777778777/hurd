@@ -613,7 +613,8 @@ diskfs_truncate (struct node *node, loff_t length)
   err = diskfs_catch_exception ();
   if (!err)
     {
-      fat_truncate_node(node, round_cluster(length) >> log2_bytes_per_cluster);
+      err = fat_truncate_node (node,
+			       round_cluster (length) >> log2_bytes_per_cluster);
       node->allocsize = round_cluster(length);
       diskfs_end_catch_exception ();
     }

@@ -224,6 +224,19 @@ check_dev (struct node *node, struct store *store, int flags)
 
       change_node_mode (node);
     }
+
+  /* Only the open store tells whether the disk or the file can be read
+     only (STORE_HARD_READONLY).  */
+  if (dev_is_readonly (dev) && (flags & O_WRITE))
+    {
+      pthread_mutex_unlock (&dev->lock);
+
+      debug ("check_dev (node: %p, store: %p, flags: %d):\n", node,
+             store, flags);
+      debug ("dev_is_readonly (dev) after the open && (flags & O_WRITE)\n");
+      debug ("check_dev return: EROFS\n");
+      return EROFS;
+    }
   pthread_mutex_unlock (&dev->lock);
 
   return 0;
@@ -832,16 +845,15 @@ netfs_check_open_permissions (struct iouser *user, struct node *np,
     }
 
   if (!err)
-    if (!np->nn->dev->store)
-      {
-        err = check_dev (np, NULL, flags);
-        if (err)
-          {
-            debug ("netfs_check_open_permissions (user: %p, np: %p,"
-                   " flags: %d, newnode: %d):\n", user, np, flags, newnode);
-            debug ("check_dev return err: %d\n", err);
-          }
-      }
+    {
+      err = check_dev (np, NULL, flags);
+      if (err)
+        {
+          debug ("netfs_check_open_permissions (user: %p, np: %p,"
+                 " flags: %d, newnode: %d):\n", user, np, flags, newnode);
+          debug ("check_dev return err: %d\n", err);
+        }
+    }
 
   if (err)
     debug ("netfs_check_open_permissions return: %d\n", err);

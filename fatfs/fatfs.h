@@ -61,6 +61,12 @@ struct disknode
   cluster_t length_of_chain;
   int chain_complete;
 
+  /* Up to here the clusters hold data of this file.  What they have behind
+     that, up to the allocated size, was never written for it and reads as
+     zeros.  Hold ALLOC_LOCK for writing to change this, or be the thread
+     that handles this pager's requests and hold it for reading.  */
+  loff_t valid_size;
+
   /* This file's pager.  */
   struct pager *pager;
 

@@ -298,6 +298,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 	    }
 	  st->st_size = np->allocsize;
 	}
+      dn->valid_size = np->allocsize;
     }
   else
     {
@@ -305,6 +306,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
       st->st_mode = S_IFREG | 0666;
       st->st_size = read_dword (dr->file_size);
       np->allocsize = np->dn_stat.st_size;
+      dn->valid_size = np->dn_stat.st_size;
 
       /* Round up to a cluster multiple.  */
       offset = np->allocsize & (bytes_per_cluster - 1);

@@ -183,8 +183,11 @@ fat_read_sblock (void)
   if (sectors_per_fat == 0)
     error (1, 0, "Number of sectors per fat is zero");
 
-  nr_of_root_dir_sectors = ((read_word (sblock->nr_of_root_dirents) *
-			    FAT_DIR_REC_LEN) - 1) / bytes_per_sector + 1;
+  /* FAT32 has no region for the root directory: there it is a chain of
+     clusters like any other directory.  */
+  nr_of_root_dir_sectors = (read_word (sblock->nr_of_root_dirents)
+			    * FAT_DIR_REC_LEN + bytes_per_sector - 1)
+    / bytes_per_sector;
 
   first_root_dir_byte = (read_word (sblock->reserved_sectors)
     + (sblock->nr_of_fat_tables * sectors_per_fat)) << log2_bytes_per_sector;
@@ -194,7 +197,12 @@ fat_read_sblock (void)
 
   nr_of_clusters = (total_sectors - first_data_sector) / sectors_per_cluster;
 
-  if (nr_of_clusters < FAT12_MAX_NR_OF_CLUSTERS)
+  if (read_word (sblock->sectors_per_fat_16) == 0)
+    /* Only FAT32 keeps the size of a FAT in the field of 32 bits.  A
+       small one can have fewer clusters than a FAT32 should have, such as
+       mkfs.fat -F 32 makes it for an EFI system partition.  */
+    fat_type = FAT32;
+  else if (nr_of_clusters < FAT12_MAX_NR_OF_CLUSTERS)
     fat_type = FAT12;
   else
     {

@@ -50,7 +50,12 @@ uid_t opt_anon_owner;
 
 static void set_compatibility_options (void)
 {
-  opt_clk_tck = 100;
+  /* Linux /proc stat times are 100Hz jiffies, but every glibc-based
+   * consumer on Hurd (procps_hertz_get -> sysconf(_SC_CLK_TCK)) converts
+   * them with CLK_TCK, which the Hurd port fixes at 1000000 because Mach
+   * reports times in microseconds.  Emit stat times in CLK_TCK units so
+   * the producer and consumers agree; --clk-tck still overrides. */
+  opt_clk_tck = OPT_CLK_TCK;
   opt_stat_mode = 0444;
 }
 

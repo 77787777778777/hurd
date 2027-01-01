@@ -178,7 +178,7 @@ fetch_root (void)
 	cluster_t rootdir;
 	int cs = 0;
 
-	rootdir = (cluster_t) *sblock->compat.fat32.root_cluster;
+	rootdir = read_dword (sblock->compat.fat32.root_cluster);
 	while (rootdir != FAT_EOC)
 	  {
 	    fat_get_next_cluster (rootdir, &rootdir);

@@ -152,6 +152,18 @@ buffer_write (struct buffer *b, const void *data, size_t len)
   if (len > size)
     len = size;
 
+  /* There is room for LEN bytes, but a part of it may be before the head.
+     Move the contents to the start of the array then, so that all the room
+     is behind them.  */
+  if (b->tail + len > b->buf + b->size)
+    {
+      size_t readable = buffer_size (b);
+
+      memmove (b->buf, b->head, readable);
+      b->head = b->buf;
+      b->tail = b->buf + readable;
+    }
+
   memcpy (b->tail, data, len);
   b->tail += len;
 
@@ -343,9 +355,6 @@ int trivfs_allow_open = O_READ | O_WRITE;
 static error_t
 open_hook (struct trivfs_control *cntl, struct iouser *user, int flags)
 {
-  error_t err;
-  dev_mode_t mode;
-
   if (flags & O_WRITE & ~trivfs_allow_open)
     return EROFS;
   if (flags & O_READ & ~trivfs_allow_open)
@@ -358,7 +367,29 @@ open_hook (struct trivfs_control *cntl, struct iouser *user, int flags)
   if (flags & O_ASYNC)
     return EOPNOTSUPP;
 
+  return 0;
+}
+
+error_t (*trivfs_check_open_hook) (struct trivfs_control *,
+				   struct iouser *, int)
+     = open_hook;
+
+/* The user is counted before the device is opened: the lock is given up
+   while the device opens and while an open waits for its answer, and the
+   last user going away in that time must see this one, or it would close
+   the device under it.  */
+static error_t
+po_create_hook (struct trivfs_peropen *po)
+{
+  error_t err = 0;
+  int flags = po->openmodes;
+  dev_mode_t mode;
+
   pthread_mutex_lock (&global_lock);
+  nperopens++;
+
+  if ((flags & (O_READ|O_WRITE)) == 0)
+    goto out;
 
   mode = 0;
   if (flags & O_READ)
@@ -370,42 +401,32 @@ open_hook (struct trivfs_control *cntl, struct iouser *user, int flags)
     {
       err = dev_open (stream_name, mode);
       if (err)
-	{
-	  pthread_mutex_unlock (&global_lock);
-	  return err;
-	}
+	goto uncount;
 
       if (!(flags & O_NONBLOCK))
 	{
 	  if (pthread_hurd_cond_wait_np (&open_alert, &global_lock))
 	    {
-	      pthread_mutex_unlock (&global_lock);
-	      return EINTR;
+	      err = EINTR;
+	      goto uncount;
 	    }
 
 	  if (!dev_already_opened ())
 	    {
-	      pthread_mutex_unlock (&global_lock);
-	      return ENODEV;
+	      err = ENODEV;
+	      goto uncount;
 	    }
 	}
     }
 
+ out:
   pthread_mutex_unlock (&global_lock);
   return 0;
-}
 
-error_t (*trivfs_check_open_hook) (struct trivfs_control *,
-				   struct iouser *, int)
-     = open_hook;
-
-static error_t
-po_create_hook (struct trivfs_peropen *po)
-{
-  pthread_mutex_lock (&global_lock);
-  nperopens++;
+ uncount:
+  nperopens--;
   pthread_mutex_unlock (&global_lock);
-  return 0;
+  return err;
 }
 
 error_t (*trivfs_peropen_create_hook) (struct trivfs_peropen *) =
@@ -416,9 +437,13 @@ po_destroy_hook (struct trivfs_peropen *po)
 {
   pthread_mutex_lock (&global_lock);
   nperopens--;
-  if (!nperopens)
+  if (!nperopens && dev_already_opened ())
     {
-      if (dev_already_opened ())
+      /* Let what was written leave before the device goes.  The lock is
+	 given up while waiting, so another user can come in: close only
+	 if none has, and the device is still open.  */
+      dev_sync (1);
+      if (!nperopens && dev_already_opened ())
 	{
 	  clear_buffer (input_buffer);
 	  dev_close ();
@@ -472,7 +497,10 @@ trivfs_goaway (struct trivfs_control *fsys, int flags)
     goto busy;
 
   if (!nosync)
-    dev_close ();
+    {
+      dev_sync (1);
+      dev_close ();
+    }
   exit (0);
 
  busy:
@@ -961,12 +989,13 @@ dev_already_opened (void)
 
 /* Close the device.  */
 /* Be careful that the global lock is already locked.  */
+/* What was written is not drained here: dev_close is also called when the
+   device has failed, and dev_sync would come back here (dev_sync ->
+   start_output -> error -> dev_close).  Those which can drain it do so
+   before the call (po_destroy_hook, trivfs_goaway).  */
 void
 dev_close (void)
 {
-  /* Sync all pending writes.  */
-  dev_sync (1);
-
   device_close (phys_device);
   mach_port_deallocate (mach_task_self (), phys_device);
   phys_device = MACH_PORT_NULL;
@@ -997,6 +1026,11 @@ start_input (int nowait)
   int size;
   error_t err;
   size_t amount;
+
+  /* The device may have been closed while a reader waited.  Do not call
+     dev_close again for nothing.  */
+  if (phys_device == MACH_PORT_NULL)
+    return EIO;
 
   size = buffer_writable (input_buffer);
 
@@ -1132,9 +1166,20 @@ start_output (int nowait)
 
   assert_backtrace (output_buffer);
 
+  /* A writer can wake up after the device has been closed: answer it
+     without calling dev_close again.  */
+  if (phys_device == MACH_PORT_NULL)
+    return EIO;
+
+  if (output_pending)
+    return 0;
+
   size = buffer_size (output_buffer);
 
-  if (size < dev_blksize || output_pending)
+  /* The device may have taken a part of a piece only.  What is left is in
+     pending_output, and when the device has room again it is sent even if
+     the output buffer is empty or holds less than a block to add.  */
+  if (size < dev_blksize && npending_output == 0)
     return 0;
 
   if (size + npending_output > IO_INBAND_MAX)
@@ -1143,8 +1188,11 @@ start_output (int nowait)
   if (dev_blksize != 1)
     size = size / dev_blksize * dev_blksize;
 
-  buffer_read (output_buffer, pending_output + npending_output, size);
-  npending_output += size;
+  if (size > 0)
+    {
+      buffer_read (output_buffer, pending_output + npending_output, size);
+      npending_output += size;
+    }
 
   err = device_write_request_inband (phys_device, phys_reply_writes,
 				     nowait? D_NOWAIT : 0,
@@ -1212,6 +1260,14 @@ device_write_reply_inband (mach_port_t reply, kern_return_t returncode, int amou
 	  npending_output -= amount;
 	  memmove (pending_output, pending_output + amount, npending_output);
 	}
+
+      /* The device has room again: send the next piece.  Without it,
+	 what is left in pending_output and in output_buffer stays there
+	 until the next write or the close; term/devio.c does the same
+	 after the answer of the device.  Without D_NOWAIT: that flag only
+	 makes the device fail when the carrier is down, and then we would
+	 close it.  */
+      start_output (0);
     }
   else
     dev_close ();
@@ -1229,10 +1285,15 @@ dev_sync (int wait)
   if (err)
     return err;
 
-  if (!output_buffer || phys_device == MACH_PORT_NULL)
+  if (!output_buffer)
     return 0;
 
-  while (buffer_readable (output_buffer) >= dev_blksize)
+  /* A piece which the device has got but not answered counts too: when the
+     device is closed, the kernel throws away what it has not taken yet.
+     The device can also go away while we wait.  */
+  while (phys_device != MACH_PORT_NULL
+	 && (output_pending || npending_output > 0
+	     || buffer_readable (output_buffer) >= dev_blksize))
     {
       err = start_output (! wait);
       if (err)

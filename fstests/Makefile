@@ -25,6 +25,9 @@ extra = fdtests opendisk
 SRCS = $(filter-out %User.c %Server.c, $(notdir $(wildcard $(srcdir)/*.c)))
 targets = $(filter-out $(extra), $(SRCS:.c=))
 
+# Several of them use threads.
+LDLIBS = -lpthread
+
 include ../Makeconf
 
 $(SRCS:.c=): %: %.o

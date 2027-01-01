@@ -138,12 +138,12 @@ vi_leave_dirnode (ino_t inode, vi_key_t new_key)
 static int
 fatnamematch (const char *dirname, const char *username, size_t unamelen)
 {
-  char *dn = strdup (dirname);
-  assert_backtrace (dn);
-
+  char dn[11];
   int dpos = 0;
   int upos = 0;
   int ext = 0;
+
+  memcpy (dn, dirname, sizeof dn);
 
   /* Deleted files. */
   if (dn[0] == FAT_DIR_NAME_DELETED || dn[0] == FAT_DIR_NAME_LAST)

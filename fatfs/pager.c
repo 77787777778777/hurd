@@ -411,13 +411,15 @@ file_pager_write_huge_page (struct node *node, vm_offset_t offset, void *buf)
       err = find_cluster (node, offset, &cluster, &lock);
       if (err)
         break;
-      pending_clusters_add (&pc, cluster);
+      err = pending_clusters_add (&pc, cluster);
+      if (err)
+	break;
       offset += bytes_per_cluster;
       left -= bytes_per_cluster;
     }
 
   if (!err)
-    pending_clusters_write (&pc);
+    err = pending_clusters_write (&pc);
 
   pthread_rwlock_unlock (&node->dn->alloc_lock);
 
@@ -471,33 +473,30 @@ root_dir_pager_write_page (vm_offset_t offset, void *buf)
 static error_t
 file_pager_write_small_page (struct node *node, vm_offset_t offset, void *buf)
 {
-  error_t err;
-  pthread_rwlock_t *lock = NULL;
+  error_t err = 0;
+  pthread_rwlock_t *lock = &node->dn->alloc_lock;
   cluster_t cluster;
   size_t write = 0;
-
-  if (offset >= node->allocsize)
-    return 0;
 
   /* Holding NODE->dn->alloc_lock effectively locks NODE->allocsize,
      at least for the cases we care about: pager_unlock_page,
      diskfs_grow and diskfs_truncate.  */
-  pthread_rwlock_rdlock (&node->dn->alloc_lock);
+  pthread_rwlock_rdlock (lock);
 
-  err = find_cluster (node, offset, &cluster, &lock);
-
-  if (!err)
+  /* The file may have been cut after the kernel sent the page.  */
+  if (offset < node->allocsize)
     {
-      err = store_write (store, FAT_FIRST_CLUSTER_BLOCK(cluster)
-			+ ((offset % bytes_per_cluster)
-			   >> store->log2_block_size),
-			(void **) buf, vm_page_size, &write);
-      if (write != vm_page_size)
+      err = find_cluster (node, offset, &cluster, &lock);
+      if (!err)
+	err = store_write (store, FAT_FIRST_CLUSTER_BLOCK(cluster)
+			   + ((offset % bytes_per_cluster)
+			      >> store->log2_block_size),
+			   buf, vm_page_size, &write);
+      if (!err && write != vm_page_size)
 	err = EIO;
     }
 
-  if (lock)
-    pthread_rwlock_unlock (lock);
+  pthread_rwlock_unlock (lock);
 
   return err;
 }
@@ -685,8 +684,17 @@ diskfs_grow (struct node *node, loff_t size, struct protid *cred)
 	    }
 
 	  if (err)
-	    /* Reflect how much we allocated successfully.  */
-	    new_size = (end_cluster - 1) >> log2_bytes_per_cluster;
+	    {
+	      /* Give back what was allocated.  No file may have clusters
+		 behind its end, and the space can be used for something
+		 smaller.  */
+	      new_size = old_size;
+	      if (! diskfs_catch_exception ())
+		{
+		  fat_truncate_node (node, old_size >> log2_bytes_per_cluster);
+		  diskfs_end_catch_exception ();
+		}
+	    }
 	}
       
       STAT_INC (file_grows);

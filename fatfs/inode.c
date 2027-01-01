@@ -332,7 +332,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   }
   
   st->st_blksize = bytes_per_sector;
-  st->st_blocks = (st->st_size - 1) / bytes_per_sector + 1;
+  st->st_blocks = np->allocsize / 512;
 
   pthread_rwlock_unlock (&np->dn->dirent_lock);
 
@@ -573,9 +573,9 @@ error_t
 diskfs_set_statfs (struct statfs *st)
 {
   st->f_type = FSTYPE_MSLOSS;
-  st->f_bsize = bytes_per_sector;
-  st->f_blocks = total_sectors;
-  st->f_bfree = fat_get_freespace () * sectors_per_cluster;
+  st->f_bsize = bytes_per_cluster;
+  st->f_blocks = nr_of_clusters;
+  st->f_bfree = fat_get_freespace ();
   st->f_bavail = st->f_bfree;
   /* There is no easy way to determine the number of (free) files on a
      FAT filesystem.  */
@@ -656,6 +656,7 @@ diskfs_truncate (struct node *node, loff_t length)
       diskfs_end_catch_exception ();
     }
   node->allocsize = round_cluster (length);
+  node->dn_stat.st_blocks = node->allocsize / 512;
   pthread_rwlock_unlock (&node->dn->alloc_lock);
 
   /* Update the size and the first cluster on disk; if we crash before, we'll

@@ -504,8 +504,9 @@ fat_extend_chain (struct node *node, cluster_t new_last_cluster, int create)
        left--;
      }
 
-   if (dn->length_of_chain << log2_bytes_per_cluster > node->allocsize)
-     node->allocsize = dn->length_of_chain << log2_bytes_per_cluster;
+   if ((loff_t) dn->length_of_chain << log2_bytes_per_cluster
+       > node->allocsize)
+     node->allocsize = (loff_t) dn->length_of_chain << log2_bytes_per_cluster;
 
    pthread_spin_unlock (&dn->chain_extension_lock);
    return err;

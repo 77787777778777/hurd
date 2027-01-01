@@ -263,8 +263,9 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
     return errno;
 
   buf = 0;
-  /* We allow extra space in case we have to do an EXTEND.  */
-  buflen = round_page (dp->dn_stat.st_size + DIRBLKSIZ);
+  /* We allow extra space in case we have to do an EXTEND, which adds a
+     cluster.  */
+  buflen = round_page (dp->dn_stat.st_size + bytes_per_cluster);
   err = vm_map (mach_task_self (),
                 &buf, buflen, 0, 1, memobj, 0, 0, prot, prot, 0);
   mach_port_deallocate (mach_task_self (), memobj);

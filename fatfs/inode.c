@@ -580,7 +580,7 @@ error_t
 diskfs_truncate (struct node *node, loff_t length)
 {
   error_t err;
-  loff_t offset;
+  size_t offset;
 
   diskfs_check_readonly ();
   assert_backtrace (!diskfs_readonly);
@@ -588,43 +588,45 @@ diskfs_truncate (struct node *node, loff_t length)
   if (length >= node->dn_stat.st_size)
     return 0;
 
-  /* If the file is not being truncated to a cluster boundary, the
-     contents of the partial cluster following the end of the file
-     must be zeroed in case it ever becomes accessible again because
-     of subsequent file growth.  */
-  offset = length & (bytes_per_cluster - 1);
+  /* The page with the new end stays.  What it has behind the end must be
+     zeroed in case it ever becomes accessible again because of subsequent
+     file growth.  */
+  offset = length & (vm_page_size - 1);
   if (offset > 0)
     {
-      diskfs_node_rdwr (node, (void *)zerocluster, length, bytes_per_cluster - offset,
-                        1, 0, 0);
-      err = diskfs_file_update_error (node, 1);
+      size_t amount = vm_page_size - offset;
+
+      if (length + amount > node->allocsize)
+	amount = node->allocsize - length;
+      err = diskfs_node_rdwr (node, (void *) zerocluster, length, amount,
+			      1, 0, 0);
+      if (!err)
+	err = diskfs_file_update_error (node, 1);
       if (err)
 	return err;
     }
 
+  cut_node_pager (node, length);
+
   pthread_rwlock_wrlock (&node->dn->alloc_lock);
-
-  /* Update the size on disk; if we crash, we'll loose.  */
-  node->dn_stat.st_size = length;
-  node->dn_set_mtime = 1;
-  node->dn_set_ctime = 1;
-  diskfs_node_update (node, 1);
-
   err = diskfs_catch_exception ();
   if (!err)
     {
       err = fat_truncate_node (node,
 			       round_cluster (length) >> log2_bytes_per_cluster);
-      node->allocsize = round_cluster(length);
       diskfs_end_catch_exception ();
     }
+  node->allocsize = round_cluster (length);
+  pthread_rwlock_unlock (&node->dn->alloc_lock);
 
+  /* Update the size and the first cluster on disk; if we crash before, we'll
+     lose.  This is not done under ALLOC_LOCK: it may need the directory's
+     pager.  */
+  node->dn_stat.st_size = length;
   node->dn_set_mtime = 1;
   node->dn_set_ctime = 1;
-  node->dn_stat_dirty = 1;
+  diskfs_node_update (node, 1);
 
-  pthread_rwlock_unlock (&node->dn->alloc_lock);
-  
   return err;
 }
 

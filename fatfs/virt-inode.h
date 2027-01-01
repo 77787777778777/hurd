@@ -24,9 +24,8 @@
 #include <errno.h>
 #include <dirent.h>
 
-/* Define struct vi_key to match your needs.  It is passed by copy,
-   so don't make it too huge.  Equality is tested with memcpy, because
-   C == operator doesn't work on structs.  */
+/* Define struct vi_key to match your needs, and vi_key_equal with it.
+   It is passed by copy, so don't make it too huge.  */
 
 struct vi_key
 {
@@ -35,6 +34,16 @@ struct vi_key
 };
 
 typedef struct vi_key vi_key_t;
+
+/* Return whether A and B are the same key.  This compares the members
+   and not the bytes: with an ino_t of 64 bits the structure ends with
+   padding, and that holds whatever was in the register or on the stack
+   before.  */
+static inline int
+vi_key_equal (vi_key_t a, vi_key_t b)
+{
+  return a.dir_inode == b.dir_inode && a.dir_offset == b.dir_offset;
+}
 
 extern vi_key_t vi_zero_key;
 

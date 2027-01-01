@@ -54,8 +54,12 @@ cluster_t nr_of_clusters;
 /* Hold this lock while converting times using gmtime.  */
 pthread_spinlock_t epoch_to_time_lock = PTHREAD_SPINLOCK_INITIALIZER;
 
-/* Hold this lock while allocating a new cluster in the FAT.  */
-pthread_spinlock_t allocate_free_cluster_lock = PTHREAD_SPINLOCK_INITIALIZER;
+/* Hold this while changing the FAT, and while looking for a free cluster
+   in it.  The entries of a FAT12 have 12 bits, so each one shares a byte
+   with one of its neighbours, and that can be a cluster of another file.
+   It is a mutex because a page of the FAT may have to be read from the
+   disk meanwhile.  */
+static pthread_mutex_t fat_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Where to look for the next free cluster. This is meant to avoid
    searching through a nearly full file system from the beginning at
@@ -231,10 +235,10 @@ fat_read_sblock (void)
 
 
 /* Write NEXT_CLUSTER in the FAT at position CLUSTER.
-   You must call this from inside diskfs_catch_exception.
-   Returns 0 (always succeeds).  */
-error_t
-fat_write_next_cluster(cluster_t cluster, cluster_t next_cluster)
+   You must call this from inside diskfs_catch_exception, with FAT_LOCK
+   held.  */
+static void
+write_next_cluster (cluster_t cluster, cluster_t next_cluster)
 {
   loff_t fat_entry_offset;
   cluster_t data;
@@ -244,13 +248,12 @@ fat_write_next_cluster(cluster_t cluster, cluster_t next_cluster)
   assert_backtrace (cluster >= 2 && cluster < nr_of_clusters + 2); 
 
   /* Keep the count of free clusters right as they are given away and
-     made free again.  Two threads can be at this for different clusters
-     at once; the count is atomic.  */
+     made free again.  */
   fat_get_next_cluster (cluster, &old_next);
   if (old_next == FAT_FREE_CLUSTER && next_cluster != FAT_FREE_CLUSTER)
-    __atomic_sub_fetch (&fat_free_clusters, 1, __ATOMIC_RELAXED);
+    fat_free_clusters--;
   else if (old_next != FAT_FREE_CLUSTER && next_cluster == FAT_FREE_CLUSTER)
-    __atomic_add_fetch (&fat_free_clusters, 1, __ATOMIC_RELAXED);
+    fat_free_clusters++;
 
   switch (fat_type)
     {
@@ -290,8 +293,16 @@ fat_write_next_cluster(cluster_t cluster, cluster_t next_cluster)
       fat_entry_offset = cluster * 4;
       write_dword (fat_image + fat_entry_offset, next_cluster & 0x0fffffff);
     }
+}
 
-  return 0;
+/* Write NEXT_CLUSTER in the FAT at position CLUSTER.
+   You must call this from inside diskfs_catch_exception.  */
+static void
+fat_write_next_cluster (cluster_t cluster, cluster_t next_cluster)
+{
+  pthread_mutex_lock (&fat_lock);
+  write_next_cluster (cluster, next_cluster);
+  pthread_mutex_unlock (&fat_lock);
 }
 
 /* Read the FAT entry at position CLUSTER into NEXT_CLUSTER.
@@ -359,7 +370,7 @@ fat_allocate_cluster (cluster_t content, cluster_t *cluster)
 
   assert_backtrace (content != FAT_FREE_CLUSTER);
 
-  pthread_spin_lock (&allocate_free_cluster_lock);
+  pthread_mutex_lock (&fat_lock);
   old_next_free_cluster = next_free_cluster;
 
   /* Loop over all clusters, starting from next_free_cluster and
@@ -387,12 +398,12 @@ fat_allocate_cluster (cluster_t content, cluster_t *cluster)
   if (found_cluster != FAT_FREE_CLUSTER)
     {
       *cluster = found_cluster;
-      fat_write_next_cluster(found_cluster, content);
+      write_next_cluster (found_cluster, content);
     }
   else 
     err = ENOSPC;
 
-  pthread_spin_unlock (&allocate_free_cluster_lock);
+  pthread_mutex_unlock (&fat_lock);
   return err;
 }
 

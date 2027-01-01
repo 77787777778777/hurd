@@ -132,7 +132,8 @@ diskfs_new_hardrefs (struct node *np)
    entries for "." and ".." among them, for the root two more).  This
    is the link count of a directory on FAT, as Linux counts it in
    fat_subdirs.  NP's size and cluster chain must be set, and no lock
-   that its pager needs may be held.  */
+   that its pager needs may be held.  Entries that cannot be read are not
+   counted.  */
 int
 fat_count_subdirs (struct node *np)
 {
@@ -141,9 +142,10 @@ fat_count_subdirs (struct node *np)
   vm_size_t buflen;
   vm_offset_t off;
   int count = 0;
+  int last = 0;
   error_t err;
 
-  if (np->dn_stat.st_size < FAT_DIR_REC_LEN)
+  if (np->dn_stat.st_size == 0)
     return 0;
 
   memobj = diskfs_get_filemap (np, VM_PROT_READ);
@@ -157,24 +159,25 @@ fat_count_subdirs (struct node *np)
   if (err)
     return 0;
 
-  err = diskfs_catch_exception ();
-  if (!err)
+  for (off = 0; !last && off < np->dn_stat.st_size; off += bytes_per_sector)
     {
-      for (off = 0; off + FAT_DIR_REC_LEN <= np->dn_stat.st_size;
-	   off += FAT_DIR_REC_LEN)
-	{
-	  struct dirrect *entry = (struct dirrect *) (buf + off);
+      struct dirrect entries[bytes_per_sector / FAT_DIR_REC_LEN];
+      int i;
 
-	  if ((char) entry->name[0] == FAT_DIR_NAME_LAST)
+      /* Reading the directory from the disk can fail.  */
+      if (hurd_safe_copyin (entries, (void *) (buf + off), sizeof entries))
+	break;
+
+      for (i = 0; i < bytes_per_sector / FAT_DIR_REC_LEN; i++)
+	if ((char) entries[i].name[0] == FAT_DIR_NAME_LAST)
+	  {
+	    last = 1;
 	    break;
-	  if ((char) entry->name[0] == FAT_DIR_NAME_DELETED)
-	    continue;
-	  if (entry->attribute & FAT_DIR_ATTR_LABEL)
-	    continue;
-	  if (entry->attribute & FAT_DIR_ATTR_DIR)
-	    count++;
-	}
-      diskfs_end_catch_exception ();
+	  }
+	else if ((char) entries[i].name[0] != FAT_DIR_NAME_DELETED
+		 && !(entries[i].attribute & FAT_DIR_ATTR_LABEL)
+		 && (entries[i].attribute & FAT_DIR_ATTR_DIR))
+	  count++;
     }
 
   munmap ((caddr_t) buf, buflen);
@@ -288,10 +291,16 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 	{
 	  np->allocsize = 0;
 	  pthread_rwlock_rdlock (&dn->alloc_lock);
-	  err = fat_extend_chain (np, FAT_EOC, 0);
+	  err = diskfs_catch_exception ();
+	  if (!err)
+	    {
+	      err = fat_extend_chain (np, FAT_EOC, 0);
+	      diskfs_end_catch_exception ();
+	    }
 	  pthread_rwlock_unlock (&dn->alloc_lock);
 	  if (err)
 	    {
+	      pthread_rwlock_unlock (&np->dn->dirent_lock);
 	      if (our_buf && buf)
 		munmap ((caddr_t) buf, buflen);
 	      return err;
@@ -328,10 +337,18 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   pthread_rwlock_unlock (&np->dn->dirent_lock);
 
   if (S_ISDIR (st->st_mode) && diskfs_root_node != 0)
-    /* The number of directory entries that name directories; for the
-       root two more, since it has no "." and ".." entries.  */
-    st->st_nlink = fat_count_subdirs (np)
-      + (np == diskfs_root_node ? 2 : 0);
+    {
+      /* The number of directory entries that name directories; for the
+	 root two more, since it has no "." and ".." entries.  */
+      st->st_nlink = fat_count_subdirs (np)
+	+ (np == diskfs_root_node ? 2 : 0);
+
+      /* A damaged directory, or one that cannot be read now, must not look
+	 as if it had been removed: libdiskfs frees the clusters of a node
+	 without links.  */
+      if (st->st_nlink < 2)
+	st->st_nlink = 2;
+    }
 
   if (our_buf && buf)
     munmap ((caddr_t) buf, buflen);
@@ -396,7 +413,7 @@ write_node (struct node *np)
 {
   error_t err;
   struct stat *st = &np->dn_stat;
-  struct dirrect *dr;
+  struct dirrect *dr, entry;
   struct node *dp;
   struct vi_key vk = vi_key(np->dn->inode);
   vm_prot_t prot = VM_PROT_READ | VM_PROT_WRITE;
@@ -447,25 +464,41 @@ write_node (struct node *np)
 		    &buf, buflen, 0, 1, memobj, 0, 0, prot, prot, 0);
       mach_port_deallocate (mach_task_self (), memobj);
       if (err)
-        {
-          error (1, err, "Could not map memory");
-        }
+	{
+	  /* NP stays dirty, and so this is tried again.  */
+	  error (0, err, "Cannot map a directory to write an entry");
+	  return;
+	}
 
       dr = (struct dirrect *) (buf + vk.dir_offset);
 
       pthread_rwlock_wrlock (&np->dn->dirent_lock);
-      write_word (dr->first_cluster_low, np->dn->start_cluster & 0xffff);
-      write_word (dr->first_cluster_high, np->dn->start_cluster >> 16);
 
-      write_dword (dr->file_size,
-		   S_ISDIR (st->st_mode) ? 0 : st->st_size);
+      /* The directory's page may have to be read from the disk, and that
+	 can fail.  */
+      err = hurd_safe_copyin (&entry, dr, sizeof entry);
+      if (!err)
+	{
+	  write_word (entry.first_cluster_low,
+		      np->dn->start_cluster & 0xffff);
+	  write_word (entry.first_cluster_high, np->dn->start_cluster >> 16);
 
-      /* Write time.  */
-      fat_from_epoch ((unsigned char *) &dr->write_date,
-		      (unsigned char *) &dr->write_time, &st->st_mtime);
+	  write_dword (entry.file_size,
+		       S_ISDIR (st->st_mode) ? 0 : st->st_size);
+
+	  /* Write time.  */
+	  fat_from_epoch ((unsigned char *) &entry.write_date,
+			  (unsigned char *) &entry.write_time, &st->st_mtime);
+
+	  err = hurd_safe_copyout (dr, &entry, sizeof entry);
+	}
 
       pthread_rwlock_unlock (&np->dn->dirent_lock);
-      np->dn_stat_dirty = 0;
+
+      if (err)
+	error (0, err, "Cannot write a directory entry");
+      else
+	np->dn_stat_dirty = 0;
 
       munmap ((caddr_t) buf, buflen);
     }
@@ -484,6 +517,10 @@ diskfs_node_reload (struct node *node)
       free(last);
       last = next;
     }
+  node->dn->first = 0;
+  node->dn->last = 0;
+  node->dn->length_of_chain = 0;
+  node->dn->chain_complete = 0;
   flush_node_pager (node);
 
   return diskfs_user_read_node (node, &ctx);

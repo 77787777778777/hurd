@@ -360,8 +360,8 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
 error_t
 diskfs_validate_owner_change (struct node *np, uid_t uid)
 {
-  /* Allow configurable uid. */
-  if (uid != 0)
+  /* All files have the same owner, which is not on the disk.  */
+  if (uid != fs_uid)
     return EINVAL;
   return 0;
 }
@@ -371,8 +371,8 @@ diskfs_validate_owner_change (struct node *np, uid_t uid)
 error_t
 diskfs_validate_group_change (struct node *np, gid_t gid)
 {
-  /* Allow configurable gid. */
-  if (gid != 0)
+  /* All files have the same group, which is not on the disk.  */
+  if (gid != fs_gid)
     return EINVAL;
   return 0;
 }

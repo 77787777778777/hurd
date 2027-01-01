@@ -761,6 +761,46 @@ flush_node_pager (struct node *node)
     }
 }
 
+/* Take what is behind LENGTH away from the pager of NODE, and its pages
+   from the kernel, but do not free the clusters yet.  Programs which have
+   the file mapped can use it all the time.  So flushing alone does not
+   help: they could get a page back while its cluster still belongs to the
+   file, and write to it later.  NODE must be locked.  */
+void
+cut_node_pager (struct node *node, loff_t length)
+{
+  struct disknode *dn = node->dn;
+  vm_offset_t start = round_page (length), end;
+  struct pager *pager;
+
+  pthread_rwlock_wrlock (&dn->alloc_lock);
+  end = round_page (node->allocsize);
+  node->allocsize = round_cluster (length);
+  pthread_rwlock_unlock (&dn->alloc_lock);
+
+  pthread_spin_lock (&node_to_page_lock);
+  pager = dn->pager;
+  if (pager)
+    ports_port_ref (pager);
+  pthread_spin_unlock (&node_to_page_lock);
+
+  if (pager)
+    {
+      if (start < end)
+	{
+	  /* The pager may be about to supply a page which it has read before
+	     ALLOCSIZE changed, and the kernel does not flush what it does not
+	     have yet.  Requests for one object are handled in their order, so
+	     such pages are there when the answer to any flush arrives.  The
+	     answer to the second one comes when nothing past the end is left
+	     to be written, and so the file can grow again.  */
+	  pager_flush_some (pager, start, vm_page_size, 1);
+	  pager_flush_some (pager, start, end - start, 1);
+	}
+      ports_port_deref (pager);
+    }
+}
+
 /* Return in *OFFSET and *SIZE the minimum valid address the pager
    will accept and the size of the object.  */
 inline error_t

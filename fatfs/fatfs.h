@@ -125,6 +125,7 @@ error_t inhibit_fat_pager (void);
 void resume_fat_pager (void);
 
 void flush_node_pager (struct node *node);
+void cut_node_pager (struct node *node, loff_t length);
 
 void write_all_disknodes (void);
 

@@ -706,7 +706,11 @@ diskfs_grow (struct node *node, loff_t size, struct protid *cred)
 {
   diskfs_check_readonly ();
   assert_backtrace (!diskfs_readonly);
-  
+
+  /* A directory entry has 32 bits for the size.  */
+  if (size > 0xffffffffLL)
+    return EFBIG;
+
   if (size > node->allocsize)
     {
       error_t err = 0;
@@ -757,6 +761,7 @@ diskfs_grow (struct node *node, loff_t size, struct protid *cred)
       STAT_INC (file_grows);
 
       node->allocsize = new_size;
+      node->dn_stat.st_blocks = new_size / 512;
 
       pthread_rwlock_unlock (&dn->alloc_lock);
 

@@ -1895,7 +1895,7 @@ destroy_paging_partition(const char	*name,
 		part = partition_of(pindex);
 		if (part && (part->id == id)) break;
 	}
-	if (! part) {
+	if (pindex == all_partitions.n_partitions || ! part) {
 		pthread_mutex_unlock(&all_partitions.lock);
 		return KERN_INVALID_ARGUMENT;
 	}

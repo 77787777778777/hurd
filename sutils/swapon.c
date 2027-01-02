@@ -450,6 +450,7 @@ swaponoff (const char *file, int add, int skipnotexisting)
 #undef verbose
 
 static int do_all;
+static error_t arg_error;
 
 int
 main (int argc, char *argv[])
@@ -494,7 +495,12 @@ main (int argc, char *argv[])
 #else
 #define ONOFF 1
 #endif
-	  swaponoff (arg, ONOFF, 0);
+	  {
+	    error_t err = swaponoff (arg, ONOFF, 0);
+
+	    if (err)
+	      arg_error = err;
+	  }
 	  break;
 
 	default:
@@ -574,5 +580,5 @@ main (int argc, char *argv[])
       vm_deallocate (mach_task_self(), (vm_offset_t) names, names_len);
     }
 
-  return 0;
+  return arg_error ? 1 : 0;
 }

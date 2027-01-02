@@ -3266,7 +3266,7 @@ S_default_pager_storage_info (mach_port_t pager,
 			      data_t *name,
 			      mach_msg_type_number_t *nameCnt)
 {
-	int		i, n, m;
+	int		i, j, n, m;
 	int		len = 0;
 	char		*names;
 	kern_return_t	kr;
@@ -3323,14 +3323,16 @@ S_default_pager_storage_info (mach_port_t pager,
 	*nameCnt = len;
 
 	names = *name;
+	j = 0;
 	for (i = 0; i < n; i++) {
 		partition_t part = partition_of(i);
 		if (part == 0)
 			continue;
 
-		(*size)[i] = ptoa(part->total_size);
-		(*free)[i] = ptoa(part->free);
+		(*size)[j] = ptoa(part->total_size);
+		(*free)[j] = ptoa(part->free);
 		names = stpcpy(names, part->name) + 1;
+		j++;
 	}
 
 	pthread_mutex_unlock(&all_partitions.lock);

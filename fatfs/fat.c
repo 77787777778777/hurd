@@ -295,14 +295,26 @@ write_next_cluster (cluster_t cluster, cluster_t next_cluster)
     }
 }
 
-/* Write NEXT_CLUSTER in the FAT at position CLUSTER.
-   You must call this from inside diskfs_catch_exception.  */
-static void
+/* Write NEXT_CLUSTER in the FAT at position CLUSTER.  A page of the FAT
+   which cannot be read or written does not keep FAT_LOCK held; the error
+   is returned.  */
+static error_t
 fat_write_next_cluster (cluster_t cluster, cluster_t next_cluster)
 {
+  error_t err;
+
   pthread_mutex_lock (&fat_lock);
+  err = diskfs_catch_exception ();
+  if (err)
+    {
+      /* A page of the FAT could not be read.  */
+      pthread_mutex_unlock (&fat_lock);
+      return err;
+    }
   write_next_cluster (cluster, next_cluster);
+  diskfs_end_catch_exception ();
   pthread_mutex_unlock (&fat_lock);
+  return err;
 }
 
 /* Read the FAT entry at position CLUSTER into NEXT_CLUSTER.
@@ -358,8 +370,8 @@ fat_get_next_cluster(cluster_t cluster, cluster_t *next_cluster)
 /* Allocate a new cluster, write CONTENT into the FAT at this new
    clusters position.  At success, 0 is returned and CLUSTER contains
    the cluster number allocated.  Otherwise, ENOSPC is returned if the
-   filesystem is full.
-   You must call this from inside diskfs_catch_exception.  */
+   filesystem is full, or the error of a page of the FAT which cannot be
+   read; FAT_LOCK is free again in either case.  */
 error_t
 fat_allocate_cluster (cluster_t content, cluster_t *cluster)
 {
@@ -372,6 +384,16 @@ fat_allocate_cluster (cluster_t content, cluster_t *cluster)
 
   pthread_mutex_lock (&fat_lock);
   old_next_free_cluster = next_free_cluster;
+
+  err = diskfs_catch_exception ();
+  if (err)
+    {
+      /* A page of the FAT could not be read.  The place the search
+	 reached says nothing about the clusters before it.  */
+      next_free_cluster = old_next_free_cluster;
+      pthread_mutex_unlock (&fat_lock);
+      return err;
+    }
 
   /* Loop over all clusters, starting from next_free_cluster and
      wrapping if reaching the end of the FAT, until we either find an
@@ -403,6 +425,7 @@ fat_allocate_cluster (cluster_t content, cluster_t *cluster)
   else 
     err = ENOSPC;
 
+  diskfs_end_catch_exception ();
   pthread_mutex_unlock (&fat_lock);
   return err;
 }
@@ -439,11 +462,20 @@ fat_extend_chain (struct node *node, cluster_t new_last_cluster, int create)
   
   pthread_spin_lock (&dn->chain_extension_lock);
 
+  err = diskfs_catch_exception ();
+  if (err)
+    {
+      /* A page of the FAT could not be read.  */
+      pthread_spin_unlock (&dn->chain_extension_lock);
+      return err;
+    }
+
   /* If we already have what we need, or we have all clusters that are
      available without allocating new ones, go out.  */
   if (new_last_cluster < dn->length_of_chain
       || (!create && dn->chain_complete))
     {
+      diskfs_end_catch_exception ();
       pthread_spin_unlock (&dn->chain_extension_lock);
       return 0;
     }
@@ -470,7 +502,14 @@ fat_extend_chain (struct node *node, cluster_t new_last_cluster, int create)
 	   if (err)
 	     break;
 	   if (prev_cluster)
-	     fat_write_next_cluster(prev_cluster, cluster);
+	     {
+	       err = fat_write_next_cluster(prev_cluster, cluster);
+	       if (err)
+		 {
+		   fat_write_next_cluster (cluster, FAT_FREE_CLUSTER);
+		   break;
+		 }
+	     }
 	   else
 	     /* XXX: Also write this to dirent structure!  */
 	     dn->start_cluster = cluster;
@@ -508,6 +547,7 @@ fat_extend_chain (struct node *node, cluster_t new_last_cluster, int create)
        > node->allocsize)
      node->allocsize = (loff_t) dn->length_of_chain << log2_bytes_per_cluster;
 
+   diskfs_end_catch_exception ();
    pthread_spin_unlock (&dn->chain_extension_lock);
    return err;
 }
@@ -586,7 +626,7 @@ fat_truncate_node (struct node *node, cluster_t clusters_to_keep)
     {
       cluster_t last = (clusters_to_keep - 1) & (CLUSTERS_PER_TABLE - 1);
 
-      fat_write_next_cluster (table->cluster[last], FAT_EOC);
+      err = fat_write_next_cluster (table->cluster[last], FAT_EOC);
       table->next = 0;
     }
   else
@@ -601,9 +641,9 @@ fat_truncate_node (struct node *node, cluster_t clusters_to_keep)
   /* Purge dangling clusters. If we die here, scandisk will have to
      clean up the remains.  First the rest of the last table.  */
   for (pos = clusters_to_keep;
-       pos < end && (pos & (CLUSTERS_PER_TABLE - 1)) != 0; pos++)
-    fat_write_next_cluster (table->cluster[pos & (CLUSTERS_PER_TABLE - 1)],
-			    FAT_FREE_CLUSTER);
+       !err && pos < end && (pos & (CLUSTERS_PER_TABLE - 1)) != 0; pos++)
+    err = fat_write_next_cluster (table->cluster[pos & (CLUSTERS_PER_TABLE - 1)],
+				  FAT_FREE_CLUSTER);
 
   /* Then the tables behind it, which are not used any more.  */
   while (cut)
@@ -611,13 +651,14 @@ fat_truncate_node (struct node *node, cluster_t clusters_to_keep)
       struct cluster_chain *next = cut->next;
       cluster_t offs;
 
-      for (offs = 0; offs < CLUSTERS_PER_TABLE && pos < end; offs++, pos++)
-	fat_write_next_cluster (cut->cluster[offs], FAT_FREE_CLUSTER);
+      for (offs = 0; !err && offs < CLUSTERS_PER_TABLE && pos < end;
+	   offs++, pos++)
+	err = fat_write_next_cluster (cut->cluster[offs], FAT_FREE_CLUSTER);
       free (cut);
       cut = next;
     }
 
-  return 0;
+  return err;
 }
 
 
